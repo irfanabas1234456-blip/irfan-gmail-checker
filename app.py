@@ -29,9 +29,9 @@ BAD_LOCALS = {"your", "you", "name", "yourname", "youremail", "email", "user", "
               "sample", "john", "johndoe", "jane", "janedoe", "someone", "xxx", "abc", "mail", "example"}
 BAD_SUFFIX = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".css", ".js", ".woff", ".woff2")
 NOREPLY = ("noreply", "no-reply", "donotreply", "do-not-reply", "mailer-daemon")
-HINTS = ("contact", "about", "support", "reach", "connect", "imprint", "impressum", "get-in-touch", "advertis", "collab",
-         "partner", "sponsor", "work-with", "business", "media-kit", "press", "hire", "write-for-us", "disclaimer",
-         "disclosure", "privacy", "dmca", "terms", "team", "faq")
+EXACT_H = {"contact", "contacts", "contactus", "about", "aboutus", "support", "reach", "connect", "imprint",
+           "impressum", "touch", "disclaimer", "disclosure", "privacy", "dmca", "terms", "faq"}
+PREFIX_H = ("advertis", "collab", "partner", "sponsor")
 FREE_BAD = {"example", "yourname", "youremail", "yourmail", "email", "name", "username", "your"}
 PATHS = ("/contact", "/contact/", "/contact-us", "/contact-us/", "/contactus", "/contact.html", "/get-in-touch",
          "/about", "/about-us", "/privacy-policy", "/terms", "/support")
@@ -115,12 +115,21 @@ def extract(html):
     return out
 
 
+def hint_url(path, text=""):
+    """Chhota page-naam (contact-us, about-us...) ho to True. Lambe article slug False."""
+    toks = [t for t in re.split(r"[-_/.]+", path.lower()) if t]
+    if 0 < len(toks) <= 4 and any(t in EXACT_H or t.startswith(PREFIX_H) for t in toks):
+        return True
+    words = text.lower().split()
+    return 0 < len(words) <= 3 and any(w.strip(".,:") in EXACT_H or w.startswith(PREFIX_H) for w in words)
+
+
 def contact_pages(base, html):
     host, urls = urlparse(base).netloc.removeprefix("www."), []
     for a in BeautifulSoup(html, "html.parser").find_all("a", href=True):
         full = urljoin(base, a["href"]).split("#")[0]
         p = urlparse(full)
-        if p.netloc.removeprefix("www.") == host and any(h in (p.path + " " + a.get_text(" ")).lower() for h in HINTS) and full not in urls:
+        if p.netloc.removeprefix("www.") == host and hint_url(p.path, a.get_text(" ")) and full not in urls:
             urls.append(full)
     return urls[:8]
 
@@ -265,7 +274,7 @@ def find(url):
     for u, content in wpl:
         if content and u not in seen:
             seen.add(u)
-            pages.append((u, content, "contact" if any(h in u.lower() for h in HINTS) else "page"))
+            pages.append((u, content, "contact" if hint_url(urlparse(u).path) else "page"))
 
     uniq, sig = [], set()
     for u, h, k in pages:
@@ -380,11 +389,12 @@ document.getElementById('f').onsubmit=async e=>{e.preventDefault();
  try{const r=await fetch('/api/find',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url})});
   const d=await r.json();
   if(!r.ok){out.innerHTML='<div class="msg err">'+esc(d.error||'Error')+'</div>';return}
-  const A=d.articles||[];
+  const A=d.articles||[],items=[];
+  A.forEach(a=>a.emails.forEach(e=>items.push({e,a})));
   document.getElementById('tabs').hidden=false;
-  document.getElementById('tarts').textContent='Articles mein ('+A.length+')';
+  document.getElementById('tarts').textContent='Articles mein ('+items.length+')';
   const ar=document.getElementById('arts');
-  ar.innerHTML=A.length?A.map(a=>'<div class="item" style="display:block"><div class="mail" style="font-size:15px"><a href="'+esc(a.url)+'" target="_blank" rel="noopener" style="color:inherit">'+esc(a.title)+'</a></div><div style="margin-top:8px;display:grid;gap:6px">'+a.emails.map(e=>'<div style="display:flex;gap:8px;align-items:center;justify-content:space-between"><b style="word-break:break-all">'+esc(e)+'</b><button class="cp" data-e="'+esc(e)+'">Copy</button></div>').join('')+'</div>'+(a.sites.length?'<div class="meta">Saath wali sites: '+a.sites.map(esc).join(', ')+'</div>':'')+'</div>').join(''):'<div class="msg">Articles mein koi email nahi mili (ya site ke articles khule nahi mil sake).</div>';
+  ar.innerHTML=items.length?items.map((x,i)=>'<div class="item'+(i?'':' best')+'"><div class="info"><div class="mail">'+esc(x.e)+'</div><div class="meta"><span class="tag top">Article mein</span>'+(x.a.sites.length?'<span class="tag">Saath wali site: '+x.a.sites.map(esc).join(', ')+'</span>':'')+'<a href="'+esc(x.a.url)+'" target="_blank" rel="noopener">'+esc(x.a.title.slice(0,60))+'</a></div></div><button class="cp" data-e="'+esc(x.e)+'">Copy</button></div>').join(''):'<div class="msg">Articles mein koi email nahi mili (ya site ke articles khule nahi mil sake).</div>';
   ar.querySelectorAll('.cp[data-e]').forEach(b=>b.onclick=()=>{navigator.clipboard.writeText(b.dataset.e);b.textContent='✓ Copied';setTimeout(()=>b.textContent='Copy',1500)});
   const pg='<details class="msg"><summary>'+d.pages.length+' alag pages dekhe gaye (dekhne ke liye click karein)</summary>'+d.pages.map(u=>'<div><a href="'+esc(u)+'" target="_blank" rel="noopener">'+esc(u)+'</a></div>').join('')+'</details>';
   if(!d.results.length){out.innerHTML='<div class="msg">In pages mein koi email nahi mili. Agar email page par nazar aati hai to shayad woh JavaScript ya image se aa rahi hai.</div>'+pg;return}
