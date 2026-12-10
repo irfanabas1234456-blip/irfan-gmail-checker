@@ -170,6 +170,62 @@ def score(email, kind, where, site, n):
     return s + min(16, 8 * (n - 1))  # jitni zyada pages par, utni asli
 
 
+def wp_posts(root):
+    """WordPress ke articles (posts) API se."""
+    try:
+        r = requests.get(root + "/wp-json/wp/v2/posts?per_page=30&_fields=link,title,content", headers=HEADERS, timeout=7)
+        data = r.json() if r.ok else []
+        return [(p.get("link") or root, BeautifulSoup((p.get("title") or {}).get("rendered", ""), "html.parser").get_text(),
+                 (p.get("content") or {}).get("rendered", "")) for p in data] if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def feed_posts(root):
+    """Agar API band ho to RSS feed se articles."""
+    try:
+        for path in ("/feed/", "/rss.xml"):
+            r = requests.get(root + path, headers=HEADERS, timeout=6)
+            if r.ok and "<item" in r.text:
+                out = []
+                for it in r.text.split("<item")[1:]:
+                    t = re.search(r"<title>\s*(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?\s*</title>", it, re.S)
+                    l = re.search(r"<link>\s*(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?\s*</link>", it, re.S)
+                    c = re.search(r"<content:encoded>\s*<!\[CDATA\[(.*?)\]\]>", it, re.S) or re.search(r"<description>\s*<!\[CDATA\[(.*?)\]\]>", it, re.S)
+                    out.append((l.group(1).strip() if l else root, t.group(1).strip() if t else "Article", c.group(1) if c else ""))
+                return out
+    except Exception:
+        pass
+    return []
+
+
+def scan_articles(posts, site, skip):
+    """Har article ke andar ki emails + us ke saath lagi bahar ki sites."""
+    out = []
+    for url, title, html in posts:
+        if not html:
+            continue
+        soup, emails = BeautifulSoup(html, "html.parser"), []
+        for a in soup.find_all("a", href=True):
+            if a["href"].lower().startswith("mailto:"):
+                emails += EMAIL_RE.findall(a["href"][7:].split("?")[0])
+        for t in soup(["script", "style"]):
+            t.decompose()
+        emails += EMAIL_RE.findall(deobf(soup.get_text(" ")))
+        emails = [e for e in dict.fromkeys(x.lower().strip(".,;:") for x in emails) if not is_fake(e) and e not in skip]
+        if not emails:
+            continue
+        sites = []
+        for a in soup.find_all("a", href=True):
+            d = urlparse(a["href"]).netloc.lower().removeprefix("www.")
+            if d and d != site and d not in SOCIAL and d not in sites:
+                sites.append(d)
+        emails.sort(key=lambda e: e.split("@")[1] not in FREE)
+        out.append({"title": title or "Article", "url": url, "emails": emails, "sites": sites[:3]})
+    out.sort(key=lambda a: a["emails"][0].split("@")[1] not in FREE)
+    return out[:40]
+
+
 def find(url):
     if not url.startswith("http"):
         url = "https://" + url
@@ -199,11 +255,12 @@ def find(url):
             add(u + "/about", "social")
     ex = ThreadPoolExecutor(max_workers=8)  # sab pages ek saath, 7 second ki hadd ke andar
     futs = [ex.submit(fetch, c[0]) for c in cands]
-    wpf = ex.submit(wp_pages, root)
-    wait(futs + [wpf], timeout=7)
+    wpf, postf, feedf = ex.submit(wp_pages, root), ex.submit(wp_posts, root), ex.submit(feed_posts, root)
+    wait(futs + [wpf, postf, feedf], timeout=7)
     ex.shutdown(wait=False, cancel_futures=True)
     got = lambda f: f.result() if f.done() and not f.cancelled() and f.exception() is None else None
     htmls, wpl = [got(f) for f in futs], got(wpf) or []
+    posts = got(postf) or got(feedf) or []
     pages = [(url, home, "home")] + [(u, h, k) for (u, k), h in zip(cands, htmls) if h]
     for u, content in wpl:
         if content and u not in seen:
@@ -230,7 +287,8 @@ def find(url):
         n = len({h[2] for h in hits})
         k, w, pg = max(hits, key=lambda h: score(e, h[0], h[1], site, 1))
         res.append({"email": e, "score": score(e, k, w, site, n), "source": k, "where": w, "page": pg})
-    return sorted(res, key=lambda x: -x["score"]), [p[0] for p in pages]
+    res.sort(key=lambda x: -x["score"])
+    return res, [p[0] for p in pages], scan_articles(posts, site, set(found))
 
 
 HITS = defaultdict(deque)
@@ -258,7 +316,7 @@ def api_find():
     out = find(url)
     if out is None:
         return jsonify(error="Site khul nahi saki (ya site ne bot ko block kiya) ya URL galat hai."), 400
-    return jsonify(results=out[0], checked=len(out[1]), pages=out[1])
+    return jsonify(results=out[0], checked=len(out[1]), pages=out[1], articles=out[2])
 
 
 LOGO = """<svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -288,7 +346,7 @@ h1{text-align:center;font-size:clamp(26px,5vw,38px);margin:0 0 8px}p.sub{text-al
 .box input{flex:1;border:0;outline:0;background:transparent;color:var(--text);font-size:16px;padding:10px 12px;min-width:0}
 .box button{border:0;border-radius:12px;padding:12px 22px;font-weight:700;color:#fff;cursor:pointer;background:linear-gradient(90deg,var(--acc),var(--acc2));font-size:15px}
 .box button:disabled{opacity:.6;cursor:wait}
-#out,#rest{margin-top:26px;display:grid;gap:12px}#rest{margin-top:0}[hidden]{display:none!important}
+#out,#rest,#arts{margin-top:26px;display:grid;gap:12px}#rest{margin-top:0}[hidden]{display:none!important}.tabs{display:flex;gap:8px;margin-top:22px}.tab{flex:1;border:1px solid var(--line);background:var(--card);color:var(--text);border-radius:12px;padding:10px;cursor:pointer;font-weight:600}.tab.on{background:linear-gradient(90deg,var(--acc),var(--acc2));color:#fff;border-color:transparent}
 .msg{text-align:center;color:var(--muted);padding:18px}.err{color:#ef4444}
 .item{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:14px 16px;display:flex;align-items:center;gap:12px;box-shadow:var(--shadow);animation:up .35s ease both}
 .item.best{border-color:var(--acc);box-shadow:0 0 0 2px rgba(99,102,241,.25),var(--shadow)}
@@ -304,7 +362,7 @@ footer{text-align:center;color:var(--muted);font-size:12px;margin-top:40px}
 <button id="theme" aria-label="Theme">🌙 Night</button></header>
 <h1>Website ki asli email nikalein</h1><p class="sub">URL daalein, fake aur placeholder emails khud hat jayengi.</p>
 <form class="box" id="f"><input id="u" placeholder="example.com" autocomplete="off" autofocus><button id="go">Search</button></form>
-<div id="out"></div><footer>© IRFAN · Sirf jayaz business contact ke liye istemal karein</footer></div>
+<div class="tabs" id="tabs" hidden><button type="button" class="tab on" data-t="out">Site ki Gmail</button><button type="button" class="tab" data-t="arts" id="tarts">Articles mein</button></div><div id="out"></div><div id="arts" hidden></div><footer>© IRFAN · Sirf jayaz business contact ke liye istemal karein</footer></div>
 <script>
 const root=document.documentElement,tb=document.getElementById('theme');
 function setTheme(t){root.dataset.theme=t;tb.textContent=t==='dark'?'☀️ Day':'🌙 Night';try{localStorage.setItem('irfan-theme',t)}catch(e){}}
@@ -312,14 +370,22 @@ let saved=null;try{saved=localStorage.getItem('irfan-theme')}catch(e){}
 setTheme(saved||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'));
 tb.onclick=()=>setTheme(root.dataset.theme==='dark'?'light':'dark');
 const out=document.getElementById('out'),go=document.getElementById('go');
+const showTab=t=>{document.querySelectorAll('.tab').forEach(b=>b.classList.toggle('on',b.dataset.t===t));document.getElementById('out').hidden=t!=='out';document.getElementById('arts').hidden=t!=='arts'};
+document.getElementById('tabs').onclick=e=>{if(e.target.dataset.t)showTab(e.target.dataset.t)};
 const esc=s=>s.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const label={mailto:'Mailto link',schema:'Site data',text:'Page text',raw:'Page code'},where={home:'Homepage',contact:'Contact/About',page:'Site page',social:'Social page'};
 document.getElementById('f').onsubmit=async e=>{e.preventDefault();
  const url=document.getElementById('u').value.trim();if(!url)return;
- go.disabled=true;out.innerHTML='<div class="msg"><div class="spin"></div>Site check ho rahi hai...</div>';
+ go.disabled=true;showTab('out');out.innerHTML='<div class="msg"><div class="spin"></div>Site check ho rahi hai...</div>';
  try{const r=await fetch('/api/find',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url})});
   const d=await r.json();
   if(!r.ok){out.innerHTML='<div class="msg err">'+esc(d.error||'Error')+'</div>';return}
+  const A=d.articles||[];
+  document.getElementById('tabs').hidden=false;
+  document.getElementById('tarts').textContent='Articles mein ('+A.length+')';
+  const ar=document.getElementById('arts');
+  ar.innerHTML=A.length?A.map(a=>'<div class="item" style="display:block"><div class="mail" style="font-size:15px"><a href="'+esc(a.url)+'" target="_blank" rel="noopener" style="color:inherit">'+esc(a.title)+'</a></div><div style="margin-top:8px;display:grid;gap:6px">'+a.emails.map(e=>'<div style="display:flex;gap:8px;align-items:center;justify-content:space-between"><b style="word-break:break-all">'+esc(e)+'</b><button class="cp" data-e="'+esc(e)+'">Copy</button></div>').join('')+'</div>'+(a.sites.length?'<div class="meta">Saath wali sites: '+a.sites.map(esc).join(', ')+'</div>':'')+'</div>').join(''):'<div class="msg">Articles mein koi email nahi mili (ya site ke articles khule nahi mil sake).</div>';
+  ar.querySelectorAll('.cp[data-e]').forEach(b=>b.onclick=()=>{navigator.clipboard.writeText(b.dataset.e);b.textContent='✓ Copied';setTimeout(()=>b.textContent='Copy',1500)});
   const pg='<details class="msg"><summary>'+d.pages.length+' alag pages dekhe gaye (dekhne ke liye click karein)</summary>'+d.pages.map(u=>'<div><a href="'+esc(u)+'" target="_blank" rel="noopener">'+esc(u)+'</a></div>').join('')+'</details>';
   if(!d.results.length){out.innerHTML='<div class="msg">In pages mein koi email nahi mili. Agar email page par nazar aati hai to shayad woh JavaScript ya image se aa rahi hai.</div>'+pg;return}
   const card=(x,i)=>'<div class="item'+(i?'':' best')+'"><div class="info"><div class="mail">'+esc(x.email)+'</div><div class="meta">'+(i?'':'<span class="tag top">Most likely</span>')+'<span class="tag">'+label[x.source]+'</span><span class="tag">'+where[x.where]+'</span><a href="'+esc(x.page)+'" target="_blank" rel="noopener">source</a></div></div><button class="cp" data-e="'+esc(x.email)+'">Copy</button></div>';
