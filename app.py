@@ -5,6 +5,7 @@ Install:  pip install flask requests beautifulsoup4
 Run:      python app.py     ->  browser mein kholein: http://127.0.0.1:5000
 """
 import os, re, json, time, socket, ipaddress
+import html as htmllib
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, wait
 from urllib.parse import urljoin, urlparse
@@ -32,6 +33,8 @@ NOREPLY = ("noreply", "no-reply", "donotreply", "do-not-reply", "mailer-daemon")
 EXACT_H = {"contact", "contacts", "contactus", "about", "aboutus", "support", "reach", "connect", "imprint",
            "impressum", "touch", "disclaimer", "disclosure", "privacy", "dmca", "terms", "faq"}
 PREFIX_H = ("advertis", "collab", "partner", "sponsor")
+SM_PATHS = ("/wp-sitemap-posts-post-1.xml", "/post-sitemap.xml", "/sitemap.xml")
+SKIP_PATH = ("/category/", "/tag/", "/author/", "/page/", "/wp-", "/feed", "/cart", "/checkout", "/my-account", "/shop")
 FREE_BAD = {"example", "yourname", "youremail", "yourmail", "email", "name", "username", "your"}
 PATHS = ("/contact", "/contact/", "/contact-us", "/contact-us/", "/contactus", "/contact.html", "/get-in-touch",
          "/about", "/about-us", "/privacy-policy", "/terms", "/support")
@@ -50,7 +53,7 @@ def safe_host(host):
         return False
 
 
-def fetch(url):
+def fetch(url, xml=False):
     """Redirects ko haath se follow karta hai taake koi private address tak na pahunch sake."""
     try:
         for _ in range(4):
@@ -61,7 +64,8 @@ def fetch(url):
             if r.is_redirect or r.is_permanent_redirect:
                 url = urljoin(url, r.headers.get("Location", ""))
                 continue
-            if r.ok and "text/html" in r.headers.get("Content-Type", "text/html"):
+            ct = r.headers.get("Content-Type", "text/html")
+            if r.ok and ("text/html" in ct or (xml and "xml" in ct)):
                 return r.raw.read(2_000_000, decode_content=True).decode(r.encoding or "utf-8", "ignore")
             return None
     except requests.RequestException:
@@ -208,29 +212,62 @@ def feed_posts(root):
     return []
 
 
+def loc_urls(xml):
+    return [u.strip() for u in re.findall(r"<loc>\s*(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?\s*</loc>", xml or "", re.S)]
+
+
+def page_title(h):
+    m = re.search(r"<title[^>]*>(.*?)</title>", h, re.S | re.I)
+    return htmllib.unescape(re.sub(r"\s+", " ", m.group(1))).strip()[:120] if m else "Article"
+
+
+def article_links(html, base, site):
+    """Homepage par lage article jaise links (lambe naam wale)."""
+    out = []
+    for a in BeautifulSoup(html, "html.parser").find_all("a", href=True):
+        full = urljoin(base, a["href"]).split("#")[0].split("?")[0]
+        p = urlparse(full)
+        toks = [t for t in re.split(r"[-_/.]+", p.path.lower()) if t]
+        if p.netloc.removeprefix("www.") == site and len(toks) >= 3 and not any(x in p.path.lower() for x in SKIP_PATH) and full not in out:
+            out.append(full)
+    return out
+
+
 def scan_articles(posts, site, skip):
     """Har article ke andar ki emails + us ke saath lagi bahar ki sites."""
     out = []
     for url, title, html in posts:
         if not html:
             continue
-        soup, emails = BeautifulSoup(html, "html.parser"), []
-        for a in soup.find_all("a", href=True):
+        soup = BeautifulSoup(html, "html.parser")
+        for t in soup(["script", "style", "header", "footer", "nav", "aside"]):
+            t.decompose()
+        body = soup.find("article") or soup.find("main") or soup
+        emails = []
+        for a in body.find_all("a", href=True):
             if a["href"].lower().startswith("mailto:"):
                 emails += EMAIL_RE.findall(a["href"][7:].split("?")[0])
-        for t in soup(["script", "style"]):
-            t.decompose()
-        emails += EMAIL_RE.findall(deobf(soup.get_text(" ")))
+        emails += EMAIL_RE.findall(deobf(body.get_text(" ")))
         emails = [e for e in dict.fromkeys(x.lower().strip(".,;:") for x in emails) if not is_fake(e) and e not in skip]
         if not emails:
             continue
         sites = []
-        for a in soup.find_all("a", href=True):
+        for a in body.find_all("a", href=True):
             d = urlparse(a["href"]).netloc.lower().removeprefix("www.")
             if d and d != site and d not in SOCIAL and d not in sites:
                 sites.append(d)
-        emails.sort(key=lambda e: e.split("@")[1] not in FREE)
         out.append({"title": title or "Article", "url": url, "emails": emails, "sites": sites[:3]})
+    n = sum(1 for p in posts if p[2])
+    if n >= 4:  # jo email aksar articles mein ho wo site ki apni hai, hata dein
+        cnt = defaultdict(int)
+        for a in out:
+            for e in a["emails"]:
+                cnt[e] += 1
+        for a in out:
+            a["emails"] = [e for e in a["emails"] if cnt[e] <= n / 2]
+        out = [a for a in out if a["emails"]]
+    for a in out:
+        a["emails"].sort(key=lambda e: e.split("@")[1] not in FREE)
     out.sort(key=lambda a: a["emails"][0].split("@")[1] not in FREE)
     return out[:40]
 
@@ -243,6 +280,7 @@ def find(url):
     if not host or not safe_host(host.split(":")[0]):
         return None
     site, root = host.removeprefix("www."), f"{pu.scheme}://{pu.netloc}"
+    t0 = time.time()
     home = fetch(url)
     if home is None:
         return None
@@ -262,14 +300,31 @@ def find(url):
         add(u, "social")
         if "facebook.com" in u:
             add(u + "/about", "social")
-    ex = ThreadPoolExecutor(max_workers=8)  # sab pages ek saath, 7 second ki hadd ke andar
+    ex = ThreadPoolExecutor(max_workers=10)
     futs = [ex.submit(fetch, c[0]) for c in cands]
     wpf, postf, feedf = ex.submit(wp_pages, root), ex.submit(wp_posts, root), ex.submit(feed_posts, root)
-    wait(futs + [wpf, postf, feedf], timeout=7)
-    ex.shutdown(wait=False, cancel_futures=True)
+    smf = [ex.submit(fetch, root + sp, True) for sp in SM_PATHS]
+    wait(futs + smf + [wpf, postf, feedf], timeout=4.5)
     got = lambda f: f.result() if f.done() and not f.cancelled() and f.exception() is None else None
     htmls, wpl = [got(f) for f in futs], got(wpf) or []
-    posts = got(postf) or got(feedf) or []
+    posts = list(got(postf) or [])
+    feed_items = got(feedf) or []
+    sm_urls = [u for f in smf for u in loc_urls(got(f) or "") if not u.endswith(".xml")]
+    skip_u = {u.rstrip("/") for u in seen} | {p[0].rstrip("/") for p in posts}
+    art_urls = []
+    for u in [i[0] for i in feed_items] + article_links(home, url, site) + sm_urls[::-1]:
+        pa = urlparse(u)
+        if (u.rstrip("/") not in skip_u and pa.netloc.removeprefix("www.") == site and not hint_url(pa.path)
+                and not any(x in pa.path.lower() for x in SKIP_PATH) and u not in art_urls):
+            art_urls.append(u)
+    art_urls = art_urls[:14]
+    f2 = [ex.submit(fetch, u) for u in art_urls]
+    wait(f2, timeout=max(1.5, 8.5 - (time.time() - t0)))
+    ex.shutdown(wait=False, cancel_futures=True)
+    for u, f in zip(art_urls, f2):
+        h = got(f)
+        if h:
+            posts.append((u, page_title(h), h))
     pages = [(url, home, "home")] + [(u, h, k) for (u, k), h in zip(cands, htmls) if h]
     for u, content in wpl:
         if content and u not in seen:
@@ -297,7 +352,7 @@ def find(url):
         k, w, pg = max(hits, key=lambda h: score(e, h[0], h[1], site, 1))
         res.append({"email": e, "score": score(e, k, w, site, n), "source": k, "where": w, "page": pg})
     res.sort(key=lambda x: -x["score"])
-    return res, [p[0] for p in pages], scan_articles(posts, site, set(found))
+    return res, [p[0] for p in pages], scan_articles(posts, site, set(found)), len(posts)
 
 
 HITS = defaultdict(deque)
@@ -325,7 +380,7 @@ def api_find():
     out = find(url)
     if out is None:
         return jsonify(error="Site khul nahi saki (ya site ne bot ko block kiya) ya URL galat hai."), 400
-    return jsonify(results=out[0], checked=len(out[1]), pages=out[1], articles=out[2])
+    return jsonify(results=out[0], checked=len(out[1]), pages=out[1], articles=out[2], art_checked=out[3])
 
 
 LOGO = """<svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -394,7 +449,7 @@ document.getElementById('f').onsubmit=async e=>{e.preventDefault();
   document.getElementById('tabs').hidden=false;
   document.getElementById('tarts').textContent='Articles mein ('+items.length+')';
   const ar=document.getElementById('arts');
-  ar.innerHTML=items.length?items.map((x,i)=>'<div class="item'+(i?'':' best')+'"><div class="info"><div class="mail">'+esc(x.e)+'</div><div class="meta"><span class="tag top">Article mein</span>'+(x.a.sites.length?'<span class="tag">Saath wali site: '+x.a.sites.map(esc).join(', ')+'</span>':'')+'<a href="'+esc(x.a.url)+'" target="_blank" rel="noopener">'+esc(x.a.title.slice(0,60))+'</a></div></div><button class="cp" data-e="'+esc(x.e)+'">Copy</button></div>').join(''):'<div class="msg">Articles mein koi email nahi mili (ya site ke articles khule nahi mil sake).</div>';
+  ar.innerHTML=items.length?items.map((x,i)=>'<div class="item'+(i?'':' best')+'"><div class="info"><div class="mail">'+esc(x.e)+'</div><div class="meta"><span class="tag top">Article mein</span>'+(x.a.sites.length?'<span class="tag">Saath wali site: '+x.a.sites.map(esc).join(', ')+'</span>':'')+'<a href="'+esc(x.a.url)+'" target="_blank" rel="noopener">'+esc(x.a.title.slice(0,60))+'</a></div></div><button class="cp" data-e="'+esc(x.e)+'">Copy</button></div>').join(''):'<div class="msg">'+(d.art_checked||0)+' articles check kiye, koi email nahi mili.'+(d.art_checked?'':' (Site ke articles khul nahi sake, shayad site ne block kiya.)')+'</div>';
   ar.querySelectorAll('.cp[data-e]').forEach(b=>b.onclick=()=>{navigator.clipboard.writeText(b.dataset.e);b.textContent='✓ Copied';setTimeout(()=>b.textContent='Copy',1500)});
   const pg='<details class="msg"><summary>'+d.pages.length+' alag pages dekhe gaye (dekhne ke liye click karein)</summary>'+d.pages.map(u=>'<div><a href="'+esc(u)+'" target="_blank" rel="noopener">'+esc(u)+'</a></div>').join('')+'</details>';
   if(!d.results.length){out.innerHTML='<div class="msg">In pages mein koi email nahi mili. Agar email page par nazar aati hai to shayad woh JavaScript ya image se aa rahi hai.</div>'+pg;return}
