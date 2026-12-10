@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""
+IRFAN Email Finder - apna branded tool.
+Install:  pip install flask requests beautifulsoup4
+Run:      python app.py     ->  browser mein kholein: http://127.0.0.1:5000
+"""
+import os, re, json, time, socket, ipaddress
+from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urljoin, urlparse
+
+import requests
+from bs4 import BeautifulSoup
+from flask import Flask, request, jsonify, Response
+
+app = Flask(__name__)
+HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; IRFAN-EmailFinder/1.0)"}
+EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9\-]+(?:\.[a-zA-Z0-9\-]+)*\.[a-zA-Z]{2,}")
+BAD_DOMAINS = {"example.com", "example.org", "domain.com", "email.com", "yourdomain.com", "yoursite.com",
+               "website.com", "test.com", "sentry.io", "wixpress.com", "schema.org", "w3.org",
+               "googleapis.com", "gstatic.com", "godaddy.com", "wordpress.com", "wordpress.org",
+               "gravatar.com", "mysite.com",
+               "themeforest.net", "envato.com", "elementor.com", "wpbakery.com", "themeisle.com", "wpengine.com",
+               "automattic.com", "jetpack.com", "yoast.com", "woocommerce.com", "wpml.org", "gmpg.org",
+               "wpbeginner.com", "cloudflare.com", "facebook.com", "fb.com", "instagram.com", "twitter.com",
+               "linktr.ee", "wix.com", "squarespace.com", "shopify.com", "weebly.com", "godaddysites.com"}
+BAD_LOCALS = {"your", "you", "name", "yourname", "youremail", "email", "user", "username", "test", "demo",
+              "sample", "john", "johndoe", "jane", "janedoe", "someone", "xxx", "abc", "mail", "example"}
+BAD_SUFFIX = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".css", ".js", ".woff", ".woff2")
+NOREPLY = ("noreply", "no-reply", "donotreply", "do-not-reply", "mailer-daemon")
+HINTS = ("contact", "about", "support", "reach", "connect", "imprint", "impressum", "get-in-touch")
+PATHS = ("/contact", "/contact-us", "/about", "/about-us", "/privacy-policy", "/terms", "/support")
+SOCIAL = ("facebook.com", "instagram.com", "linktr.ee", "twitter.com", "x.com")
+FREE = {"gmail.com", "yahoo.com", "outlook.com", "hotmail.com", "icloud.com", "proton.me", "protonmail.com"}
+
+
+def safe_host(host):
+    try:
+        for info in socket.getaddrinfo(host, None):
+            ip = ipaddress.ip_address(info[4][0])
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def fetch(url):
+    """Redirects ko haath se follow karta hai taake koi private address tak na pahunch sake."""
+    try:
+        for _ in range(4):
+            host = urlparse(url).hostname or ""
+            if not safe_host(host):
+                return None
+            r = requests.get(url, headers=HEADERS, timeout=12, allow_redirects=False, stream=True)
+            if r.is_redirect or r.is_permanent_redirect:
+                url = urljoin(url, r.headers.get("Location", ""))
+                continue
+            if r.ok and "text/html" in r.headers.get("Content-Type", "text/html"):
+                return r.raw.read(2_000_000, decode_content=True).decode(r.encoding or "utf-8", "ignore")
+            return None
+    except requests.RequestException:
+        pass
+    return None
+
+
+def decode_cf(h):
+    try:
+        k = int(h[:2], 16)
+        return "".join(chr(int(h[i:i + 2], 16) ^ k) for i in range(2, len(h), 2))
+    except ValueError:
+        return None
+
+
+def deobf(t):
+    t = re.sub(r"\s*[\[\(\{]\s*at\s*[\]\)\}]\s*", "@", t, flags=re.I)
+    return re.sub(r"\s*[\[\(\{]\s*dot\s*[\]\)\}]\s*", ".", t, flags=re.I)
+
+
+def is_fake(e):
+    e = e.lower().strip(".")
+    if e.endswith(BAD_SUFFIX) or "@2x" in e or "@3x" in e:
+        return True
+    local, _, dom = e.partition("@")
+    if not dom or dom in BAD_DOMAINS or local in BAD_LOCALS or local.startswith(NOREPLY):
+        return True
+    return bool(re.fullmatch(r"[0-9a-f]{16,}", local))
+
+
+def extract(html):
+    soup, out = BeautifulSoup(html, "html.parser"), []
+    for a in soup.find_all("a", href=True):
+        if a["href"].lower().startswith("mailto:"):
+            out += [(m, "mailto") for m in EMAIL_RE.findall(a["href"][7:].split("?")[0])]
+    for t in soup.select("[data-cfemail]"):
+        d = decode_cf(t["data-cfemail"])
+        if d:
+            out.append((d, "mailto"))
+    for s in soup.find_all("script", type="application/ld+json"):
+        try:
+            out += [(m, "schema") for m in EMAIL_RE.findall(json.dumps(json.loads(s.string or "")))]
+        except (json.JSONDecodeError, TypeError):
+            pass
+    for t in soup(["script", "style", "noscript"]):
+        t.decompose()
+    out += [(m, "text") for m in EMAIL_RE.findall(deobf(soup.get_text(" ")))]
+    return out
+
+
+def contact_pages(base, html):
+    host, urls = urlparse(base).netloc, []
+    for a in BeautifulSoup(html, "html.parser").find_all("a", href=True):
+        full = urljoin(base, a["href"]).split("#")[0]
+        p = urlparse(full)
+        if p.netloc == host and any(h in (p.path + " " + a.get_text(" ")).lower() for h in HINTS) and full not in urls:
+            urls.append(full)
+    return urls[:5]
+
+
+def social_links(base, html):
+    out = []
+    for a in BeautifulSoup(html, "html.parser").find_all("a", href=True):
+        h = urljoin(base, a["href"]).split("?")[0].rstrip("/")
+        d = urlparse(h).netloc.removeprefix("www.")
+        if d in SOCIAL and len(urlparse(h).path) > 1 and not re.search(r"/(sharer|share|intent|dialog|plugins)", h) and h not in out:
+            out.append(h)
+    return out[:3]
+
+
+def wp_pages(root):
+    """WordPress ke pages ka content API se (agar site ne khula rakha ho)."""
+    try:
+        r = requests.get(root + "/wp-json/wp/v2/pages?per_page=20&_fields=link,content", headers=HEADERS, timeout=10)
+        data = r.json() if r.ok else []
+        return [(p.get("link") or root, (p.get("content") or {}).get("rendered", "")) for p in data] if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def score(email, kind, where, site, n):
+    s = {"mailto": 50, "schema": 40, "text": 20}[kind] + {"home": 0, "page": 5, "contact": 25, "social": 30}[where]
+    dom, root = email.split("@")[1], ".".join(site.split(".")[-2:])
+    if dom == root or dom.endswith("." + root):
+        s += 30
+    elif dom in FREE:
+        s += 20
+    else:
+        s -= 15
+    return s + min(16, 8 * (n - 1))  # jitni zyada pages par, utni asli
+
+
+def find(url):
+    if not url.startswith("http"):
+        url = "https://" + url
+    pu = urlparse(url)
+    host = pu.netloc.lower()
+    if not host or not safe_host(host.split(":")[0]):
+        return None
+    site, root = host.removeprefix("www."), f"{pu.scheme}://{pu.netloc}"
+    home = fetch(url)
+    if home is None:
+        return None
+
+    cands, seen = [], {url}
+
+    def add(u, kind):
+        if u not in seen and len(cands) < 14:
+            seen.add(u)
+            cands.append((u, kind))
+
+    for u in contact_pages(url, home):
+        add(u, "contact")
+    for path in PATHS:
+        add(root + path, "contact")
+    for u in social_links(url, home):
+        add(u, "social")
+        if "facebook.com" in u:
+            add(u + "/about", "social")
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        htmls = list(ex.map(lambda c: fetch(c[0]), cands))
+    pages = [(url, home, "home")] + [(u, h, k) for (u, k), h in zip(cands, htmls) if h]
+    for u, content in wp_pages(root):
+        if content and u not in seen:
+            seen.add(u)
+            pages.append((u, content, "contact" if any(h in u.lower() for h in HINTS) else "page"))
+
+    found = defaultdict(list)  # email -> [(kind, where, page)]
+    for pg, html, where in pages:
+        for e, k in extract(html):
+            e = e.strip().strip(".,;:").lower()
+            if not is_fake(e):
+                found[e].append((k, where, pg))
+    res = []
+    for e, hits in found.items():
+        n = len({h[2] for h in hits})
+        k, w, pg = max(hits, key=lambda h: score(e, h[0], h[1], site, 1))
+        res.append({"email": e, "score": score(e, k, w, site, n), "source": k, "where": w, "page": pg})
+    return sorted(res, key=lambda x: -x["score"])
+
+
+HITS = defaultdict(deque)
+
+
+def too_many():
+    """Ek IP se 1 minute mein 8 se zyada search nahi (spam se bachao)."""
+    ip = (request.headers.get("X-Forwarded-For", request.remote_addr) or "").split(",")[0].strip()
+    q, now = HITS[ip], time.time()
+    while q and now - q[0] > 60:
+        q.popleft()
+    if len(q) >= 8:
+        return True
+    q.append(now)
+    return False
+
+
+@app.post("/api/find")
+def api_find():
+    if too_many():
+        return jsonify(error="Bohat zyada searches. Ek minute baad dobara koshish karein."), 429
+    url = ((request.get_json(silent=True) or {}).get("url") or "").strip()
+    if not url:
+        return jsonify(error="URL likhein."), 400
+    res = find(url)
+    if res is None:
+        return jsonify(error="Site khul nahi saki ya URL galat hai."), 400
+    return jsonify(results=res)
+
+
+LOGO = """<svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#6366f1"/><stop offset="1" stop-color="#06b6d4"/></linearGradient></defs>
+<rect width="64" height="64" rx="16" fill="url(#g)"/>
+<rect x="12" y="19" width="40" height="28" rx="6" fill="none" stroke="#fff" stroke-width="3.5"/>
+<path d="M14 23l18 13 18-13" fill="none" stroke="#fff" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="50" cy="16" r="7" fill="#fbbf24" stroke="#fff" stroke-width="2.5"/>
+<path d="M50 12.5v7M47.5 12.5h5M47.5 19.5h5" stroke="#78350f" stroke-width="1.8" stroke-linecap="round"/></svg>"""
+
+PAGE = """<!doctype html><html lang="ur"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>IRFAN Email Finder</title><link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<style>
+:root{--bg:#f4f6fb;--card:#fff;--text:#0f172a;--muted:#64748b;--line:#e2e8f0;--acc:#6366f1;--acc2:#06b6d4;--ok:#16a34a;--shadow:0 10px 30px rgba(99,102,241,.12)}
+:root[data-theme=dark]{--bg:#0b1020;--card:#131a2e;--text:#e8ecf8;--muted:#94a3b8;--line:#253050;--shadow:0 10px 30px rgba(0,0,0,.45)}
+*{box-sizing:border-box}body{margin:0;font-family:Inter,system-ui,Segoe UI,Arial,sans-serif;background:var(--bg);color:var(--text);transition:background .3s,color .3s;min-height:100vh}
+body::before{content:"";position:fixed;inset:0;background:radial-gradient(600px 300px at 15% -5%,rgba(99,102,241,.25),transparent),radial-gradient(500px 300px at 90% 0%,rgba(6,182,212,.22),transparent);pointer-events:none}
+.wrap{position:relative;max-width:760px;margin:0 auto;padding:24px 18px 60px}
+header{display:flex;align-items:center;justify-content:space-between;margin-bottom:46px}
+.brand{display:flex;align-items:center;gap:12px}.brand svg{width:46px;height:46px;filter:drop-shadow(0 6px 10px rgba(99,102,241,.4))}
+.brand b{font-size:26px;letter-spacing:5px;background:linear-gradient(90deg,var(--acc),var(--acc2));-webkit-background-clip:text;background-clip:text;color:transparent}
+.brand small{display:block;color:var(--muted);font-size:11px;letter-spacing:2px;margin-top:-2px}
+#theme{border:1px solid var(--line);background:var(--card);color:var(--text);border-radius:999px;padding:9px 14px;cursor:pointer;font-size:14px;box-shadow:var(--shadow)}
+h1{text-align:center;font-size:clamp(26px,5vw,38px);margin:0 0 8px}p.sub{text-align:center;color:var(--muted);margin:0 0 28px}
+.box{display:flex;gap:10px;background:var(--card);border:1px solid var(--line);padding:10px;border-radius:18px;box-shadow:var(--shadow)}
+.box input{flex:1;border:0;outline:0;background:transparent;color:var(--text);font-size:16px;padding:10px 12px;min-width:0}
+.box button{border:0;border-radius:12px;padding:12px 22px;font-weight:700;color:#fff;cursor:pointer;background:linear-gradient(90deg,var(--acc),var(--acc2));font-size:15px}
+.box button:disabled{opacity:.6;cursor:wait}
+#out,#rest{margin-top:26px;display:grid;gap:12px}#rest{margin-top:0}[hidden]{display:none!important}
+.msg{text-align:center;color:var(--muted);padding:18px}.err{color:#ef4444}
+.item{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:14px 16px;display:flex;align-items:center;gap:12px;box-shadow:var(--shadow);animation:up .35s ease both}
+.item.best{border-color:var(--acc);box-shadow:0 0 0 2px rgba(99,102,241,.25),var(--shadow)}
+.info{flex:1;min-width:0}.mail{font-weight:700;font-size:16px;word-break:break-all}
+.meta{color:var(--muted);font-size:12px;margin-top:4px;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.tag{background:rgba(99,102,241,.14);color:var(--acc);border-radius:999px;padding:2px 9px;font-weight:600}.tag.top{background:rgba(22,163,74,.15);color:var(--ok)}
+.meta a{color:var(--muted)}.cp{border:1px solid var(--line);background:transparent;color:var(--text);border-radius:10px;padding:8px 12px;cursor:pointer}
+.spin{width:22px;height:22px;border:3px solid var(--line);border-top-color:var(--acc);border-radius:50%;animation:r .8s linear infinite;margin:0 auto 8px}
+@keyframes r{to{transform:rotate(360deg)}}@keyframes up{from{opacity:0;transform:translateY(8px)}}
+footer{text-align:center;color:var(--muted);font-size:12px;margin-top:40px}
+</style></head><body><div class="wrap">
+<header><div class="brand">__LOGO__<div><b>IRFAN</b><small>EMAIL FINDER</small></div></div>
+<button id="theme" aria-label="Theme">🌙 Night</button></header>
+<h1>Website ki asli email nikalein</h1><p class="sub">URL daalein, fake aur placeholder emails khud hat jayengi.</p>
+<form class="box" id="f"><input id="u" placeholder="example.com" autocomplete="off" autofocus><button id="go">Search</button></form>
+<div id="out"></div><footer>© IRFAN · Sirf jayaz business contact ke liye istemal karein</footer></div>
+<script>
+const root=document.documentElement,tb=document.getElementById('theme');
+function setTheme(t){root.dataset.theme=t;tb.textContent=t==='dark'?'☀️ Day':'🌙 Night';try{localStorage.setItem('irfan-theme',t)}catch(e){}}
+let saved=null;try{saved=localStorage.getItem('irfan-theme')}catch(e){}
+setTheme(saved||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'));
+tb.onclick=()=>setTheme(root.dataset.theme==='dark'?'light':'dark');
+const out=document.getElementById('out'),go=document.getElementById('go');
+const esc=s=>s.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const label={mailto:'Mailto link',schema:'Site data',text:'Page text'},where={home:'Homepage',contact:'Contact/About',page:'Site page',social:'Social page'};
+document.getElementById('f').onsubmit=async e=>{e.preventDefault();
+ const url=document.getElementById('u').value.trim();if(!url)return;
+ go.disabled=true;out.innerHTML='<div class="msg"><div class="spin"></div>Site check ho rahi hai...</div>';
+ try{const r=await fetch('/api/find',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url})});
+  const d=await r.json();
+  if(!r.ok){out.innerHTML='<div class="msg err">'+esc(d.error||'Error')+'</div>';return}
+  if(!d.results.length){out.innerHTML='<div class="msg">Koi asli email nahi mili. Ho sakta hai site JavaScript se load hoti ho ya email image mein ho.</div>';return}
+  const card=(x,i)=>'<div class="item'+(i?'':' best')+'"><div class="info"><div class="mail">'+esc(x.email)+'</div><div class="meta">'+(i?'':'<span class="tag top">Most likely</span>')+'<span class="tag">'+label[x.source]+'</span><span class="tag">'+where[x.where]+'</span><a href="'+esc(x.page)+'" target="_blank" rel="noopener">source</a></div></div><button class="cp" data-e="'+esc(x.email)+'">Copy</button></div>';
+  const top=d.results.slice(0,2),rest=d.results.slice(2);
+  out.innerHTML=top.map(card).join('')+(rest.length?'<button class="cp" id="more">Baqi '+rest.length+' dikhayein</button><div id="rest" hidden>'+rest.map((x,i)=>card(x,i+2)).join('')+'</div>':'');
+  out.querySelectorAll('.cp[data-e]').forEach(b=>b.onclick=()=>{navigator.clipboard.writeText(b.dataset.e);b.textContent='✓ Copied';setTimeout(()=>b.textContent='Copy',1500)});
+  const m=document.getElementById('more');if(m)m.onclick=()=>{document.getElementById('rest').hidden=false;m.remove()};
+ }catch(_){out.innerHTML='<div class="msg err">Server se rabta nahi hua.</div>'}finally{go.disabled=false}};
+</script></body></html>"""
+
+
+@app.get("/")
+def home():
+    return Response(PAGE.replace("__LOGO__", LOGO), mimetype="text/html")
+
+
+@app.get("/favicon.svg")
+def favicon():
+    return Response(LOGO, mimetype="image/svg+xml")
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=False)
