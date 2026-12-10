@@ -8,7 +8,7 @@ import os, re, json, time, socket, ipaddress
 import html as htmllib
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, wait
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, unquote
 
 import requests
 from bs4 import BeautifulSoup
@@ -82,8 +82,11 @@ def decode_cf(h):
 
 
 def deobf(t):
+    t = re.sub("[\u200b\u200c\u200d\u2060\ufeff]", "", t)
     t = re.sub(r"\s*[\[\(\{]\s*at\s*[\]\)\}]\s*", "@", t, flags=re.I)
-    return re.sub(r"\s*[\[\(\{]\s*dot\s*[\]\)\}]\s*", ".", t, flags=re.I)
+    t = re.sub(r"\s*[\[\(\{]\s*dot\s*[\]\)\}]\s*", ".", t, flags=re.I)
+    t = re.sub(r"([A-Za-z0-9._%+\-]+)\s*@\s+((?:gmail|yahoo|outlook|hotmail|icloud)\.com)", r"\1@\2", t, flags=re.I)
+    return re.sub(r"\b([A-Za-z0-9._%+\-]+)\s+at\s+(gmail|yahoo|outlook|hotmail)\s+dot\s+com\b", r"\1@\2.com", t, flags=re.I)
 
 
 def is_fake(e):
@@ -234,21 +237,43 @@ def article_links(html, base, site):
 
 
 def scan_articles(posts, site, skip):
-    """Har article ke andar ki emails + us ke saath lagi bahar ki sites."""
-    out = []
+    """Har article ke andar ki emails + us ke saath lagi bahar ki sites. Hata di gayi emails ki wajah bhi."""
+    out, dbg, lens = [], [], []
     for url, title, html in posts:
         if not html:
             continue
         soup = BeautifulSoup(html, "html.parser")
-        for t in soup(["script", "style", "header", "footer", "nav", "aside"]):
+        for t in soup(["script", "style"]):
             t.decompose()
-        body = soup.find("article") or soup.find("main") or soup
-        emails = []
+        cands = soup.find_all(["article", "main"])
+        if cands:
+            body = max(cands, key=lambda c: len(c.get_text(" ")))
+            for t in body("nav"):
+                t.decompose()
+        else:
+            for t in soup(["header", "footer", "nav", "aside"]):
+                t.decompose()
+            body = soup
+        lens.append(len(body.get_text(" ", strip=True)))
+        raw = []
         for a in body.find_all("a", href=True):
-            if a["href"].lower().startswith("mailto:"):
-                emails += EMAIL_RE.findall(a["href"][7:].split("?")[0])
-        emails += EMAIL_RE.findall(deobf(body.get_text(" ")))
-        emails = [e for e in dict.fromkeys(x.lower().strip(".,;:") for x in emails) if not is_fake(e) and e not in skip]
+            h = unquote(a["href"])
+            if h.lower().startswith("mailto:"):
+                raw += EMAIL_RE.findall(h[7:].split("?")[0])
+            elif "email-protection#" in h:
+                d = decode_cf(h.split("#")[-1])
+                raw += EMAIL_RE.findall(d or "")
+        for t in body.select("[data-cfemail]"):
+            raw += EMAIL_RE.findall(decode_cf(t["data-cfemail"]) or "")
+        raw += EMAIL_RE.findall(deobf(body.get_text(" ")))
+        emails = []
+        for e in dict.fromkeys(x.lower().strip(".,;:") for x in raw):
+            if is_fake(e):
+                dbg.append({"email": e, "why": "fake/placeholder jaisi", "url": url})
+            elif e in skip:
+                dbg.append({"email": e, "why": "site ki apni email (pehle tab mein hai)", "url": url})
+            else:
+                emails.append(e)
         if not emails:
             continue
         sites = []
@@ -258,18 +283,25 @@ def scan_articles(posts, site, skip):
                 sites.append(d)
         out.append({"title": title or "Article", "url": url, "emails": emails, "sites": sites[:3]})
     n = sum(1 for p in posts if p[2])
-    if n >= 4:  # jo email aksar articles mein ho wo site ki apni hai, hata dein
+    if n >= 4:  # jo email aksar articles mein ho wo site ki apni hai
         cnt = defaultdict(int)
         for a in out:
             for e in a["emails"]:
                 cnt[e] += 1
         for a in out:
+            for e in a["emails"]:
+                if cnt[e] > n / 2:
+                    dbg.append({"email": e, "why": "aksar articles mein hai (site-wide)", "url": a["url"]})
             a["emails"] = [e for e in a["emails"] if cnt[e] <= n / 2]
         out = [a for a in out if a["emails"]]
     for a in out:
         a["emails"].sort(key=lambda e: e.split("@")[1] not in FREE)
     out.sort(key=lambda a: a["emails"][0].split("@")[1] not in FREE)
-    return out[:40]
+    avg = sum(lens) // len(lens) if lens else 0
+    info = f"{len(lens)} articles mein text mila (ausat {avg} characters)."
+    if lens and avg < 400:
+        info += " Text bohat kam hai, shayad site content JavaScript se laati hai."
+    return out[:40], dbg[:40], info
 
 
 def find(url):
@@ -352,7 +384,8 @@ def find(url):
         k, w, pg = max(hits, key=lambda h: score(e, h[0], h[1], site, 1))
         res.append({"email": e, "score": score(e, k, w, site, n), "source": k, "where": w, "page": pg})
     res.sort(key=lambda x: -x["score"])
-    return res, [p[0] for p in pages], scan_articles(posts, site, set(found)), len(posts)
+    arts, dbg, info = scan_articles(posts, site, set(found))
+    return res, [p[0] for p in pages], arts, len(posts), dbg, info
 
 
 HITS = defaultdict(deque)
@@ -380,7 +413,7 @@ def api_find():
     out = find(url)
     if out is None:
         return jsonify(error="Site khul nahi saki (ya site ne bot ko block kiya) ya URL galat hai."), 400
-    return jsonify(results=out[0], checked=len(out[1]), pages=out[1], articles=out[2], art_checked=out[3])
+    return jsonify(results=out[0], checked=len(out[1]), pages=out[1], articles=out[2], art_checked=out[3], dropped=out[4], art_info=out[5])
 
 
 LOGO = """<svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -449,7 +482,8 @@ document.getElementById('f').onsubmit=async e=>{e.preventDefault();
   document.getElementById('tabs').hidden=false;
   document.getElementById('tarts').textContent='Articles mein ('+items.length+')';
   const ar=document.getElementById('arts');
-  ar.innerHTML=items.length?items.map((x,i)=>'<div class="item'+(i?'':' best')+'"><div class="info"><div class="mail">'+esc(x.e)+'</div><div class="meta"><span class="tag top">Article mein</span>'+(x.a.sites.length?'<span class="tag">Saath wali site: '+x.a.sites.map(esc).join(', ')+'</span>':'')+'<a href="'+esc(x.a.url)+'" target="_blank" rel="noopener">'+esc(x.a.title.slice(0,60))+'</a></div></div><button class="cp" data-e="'+esc(x.e)+'">Copy</button></div>').join(''):'<div class="msg">'+(d.art_checked||0)+' articles check kiye, koi email nahi mili.'+(d.art_checked?'':' (Site ke articles khul nahi sake, shayad site ne block kiya.)')+'</div>';
+  const dbg='<div class="msg">'+esc(d.art_info||'')+'</div>'+((d.dropped&&d.dropped.length)?'<details class="msg"><summary>'+d.dropped.length+' emails hata di gayi (wajah dekhne ke liye click karein)</summary>'+d.dropped.map(x=>'<div><b>'+esc(x.email)+'</b> - '+esc(x.why)+' <a href="'+esc(x.url)+'" target="_blank" rel="noopener">article</a></div>').join('')+'</details>':'');
+  ar.innerHTML=(items.length?items.map((x,i)=>'<div class="item'+(i?'':' best')+'"><div class="info"><div class="mail">'+esc(x.e)+'</div><div class="meta"><span class="tag top">Article mein</span>'+(x.a.sites.length?'<span class="tag">Saath wali site: '+x.a.sites.map(esc).join(', ')+'</span>':'')+'<a href="'+esc(x.a.url)+'" target="_blank" rel="noopener">'+esc(x.a.title.slice(0,60))+'</a></div></div><button class="cp" data-e="'+esc(x.e)+'">Copy</button></div>').join(''):'<div class="msg">'+(d.art_checked||0)+' articles check kiye, koi email nahi mili.'+(d.art_checked?'':' (Site ke articles khul nahi sake, shayad site ne block kiya.)')+'</div>')+dbg;
   ar.querySelectorAll('.cp[data-e]').forEach(b=>b.onclick=()=>{navigator.clipboard.writeText(b.dataset.e);b.textContent='✓ Copied';setTimeout(()=>b.textContent='Copy',1500)});
   const pg='<details class="msg"><summary>'+d.pages.length+' alag pages dekhe gaye (dekhne ke liye click karein)</summary>'+d.pages.map(u=>'<div><a href="'+esc(u)+'" target="_blank" rel="noopener">'+esc(u)+'</a></div>').join('')+'</details>';
   if(!d.results.length){out.innerHTML='<div class="msg">In pages mein koi email nahi mili. Agar email page par nazar aati hai to shayad woh JavaScript ya image se aa rahi hai.</div>'+pg;return}
