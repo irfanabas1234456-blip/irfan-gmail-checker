@@ -52,7 +52,7 @@ def fetch(url):
             host = urlparse(url).hostname or ""
             if not safe_host(host):
                 return None
-            r = requests.get(url, headers=HEADERS, timeout=12, allow_redirects=False, stream=True)
+            r = requests.get(url, headers=HEADERS, timeout=6, allow_redirects=False, stream=True)
             if r.is_redirect or r.is_permanent_redirect:
                 url = urljoin(url, r.headers.get("Location", ""))
                 continue
@@ -130,7 +130,7 @@ def social_links(base, html):
 def wp_pages(root):
     """WordPress ke pages ka content API se (agar site ne khula rakha ho)."""
     try:
-        r = requests.get(root + "/wp-json/wp/v2/pages?per_page=20&_fields=link,content", headers=HEADERS, timeout=10)
+        r = requests.get(root + "/wp-json/wp/v2/pages?per_page=20&_fields=link,content", headers=HEADERS, timeout=5)
         data = r.json() if r.ok else []
         return [(p.get("link") or root, (p.get("content") or {}).get("rendered", "")) for p in data] if isinstance(data, list) else []
     except Exception:
@@ -164,7 +164,7 @@ def find(url):
     cands, seen = [], {url}
 
     def add(u, kind):
-        if u not in seen and len(cands) < 14:
+        if u not in seen and len(cands) < 10:
             seen.add(u)
             cands.append((u, kind))
 
