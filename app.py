@@ -14,7 +14,8 @@ from bs4 import BeautifulSoup
 from flask import Flask, request, jsonify, Response
 
 app = Flask(__name__)
-HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; IRFAN-EmailFinder/1.0)"}
+HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+           "Accept-Language": "en-US,en;q=0.9"}
 EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9\-]+(?:\.[a-zA-Z0-9\-]+)*\.[a-zA-Z]{2,}")
 BAD_DOMAINS = {"example.com", "example.org", "domain.com", "email.com", "yourdomain.com", "yoursite.com",
                "website.com", "test.com", "sentry.io", "wixpress.com", "schema.org", "w3.org",
@@ -29,7 +30,8 @@ BAD_LOCALS = {"your", "you", "name", "yourname", "youremail", "email", "user", "
 BAD_SUFFIX = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".css", ".js", ".woff", ".woff2")
 NOREPLY = ("noreply", "no-reply", "donotreply", "do-not-reply", "mailer-daemon")
 HINTS = ("contact", "about", "support", "reach", "connect", "imprint", "impressum", "get-in-touch")
-PATHS = ("/contact", "/contact-us", "/about", "/about-us", "/privacy-policy", "/terms", "/support")
+PATHS = ("/contact", "/contact/", "/contact-us", "/contact-us/", "/contactus", "/contact.html", "/get-in-touch",
+         "/about", "/about-us", "/privacy-policy", "/terms", "/support")
 SOCIAL = ("facebook.com", "instagram.com", "linktr.ee", "twitter.com", "x.com")
 FREE = {"gmail.com", "yahoo.com", "outlook.com", "hotmail.com", "icloud.com", "proton.me", "protonmail.com"}
 
@@ -104,15 +106,16 @@ def extract(html):
     for t in soup(["script", "style", "noscript"]):
         t.decompose()
     out += [(m, "text") for m in EMAIL_RE.findall(deobf(soup.get_text(" ")))]
+    out += [(m, "raw") for m in EMAIL_RE.findall(deobf(html))]  # page code mein chhupi (aakhri sahara)
     return out
 
 
 def contact_pages(base, html):
-    host, urls = urlparse(base).netloc, []
+    host, urls = urlparse(base).netloc.removeprefix("www."), []
     for a in BeautifulSoup(html, "html.parser").find_all("a", href=True):
         full = urljoin(base, a["href"]).split("#")[0]
         p = urlparse(full)
-        if p.netloc == host and any(h in (p.path + " " + a.get_text(" ")).lower() for h in HINTS) and full not in urls:
+        if p.netloc.removeprefix("www.") == host and any(h in (p.path + " " + a.get_text(" ")).lower() for h in HINTS) and full not in urls:
             urls.append(full)
     return urls[:5]
 
@@ -151,7 +154,7 @@ def related(dom, site):
 
 
 def score(email, kind, where, site, n):
-    s = {"mailto": 50, "schema": 40, "text": 20}[kind] + {"home": 0, "page": 5, "contact": 25, "social": 30}[where]
+    s = {"mailto": 50, "schema": 40, "text": 20, "raw": 10}[kind] + {"home": 0, "page": 5, "contact": 25, "social": 30}[where]
     dom, root = email.split("@")[1], ".".join(site.split(".")[-2:])
     if dom == root or dom.endswith("." + root) or related(dom, site):
         s += 30
@@ -177,7 +180,7 @@ def find(url):
     cands, seen = [], {url}
 
     def add(u, kind):
-        if u not in seen and len(cands) < 10:
+        if u not in seen and len(cands) < 12:
             seen.add(u)
             cands.append((u, kind))
 
@@ -203,12 +206,15 @@ def find(url):
             e = e.strip().strip(".,;:").lower()
             if not is_fake(e):
                 found[e].append((k, where, pg))
+    if any(h[0] != "raw" for hits in found.values() for h in hits):  # asli mil gayi to raw hata dein
+        found = {e: [h for h in hits if h[0] != "raw"] for e, hits in found.items()}
+        found = {e: h for e, h in found.items() if h}
     res = []
     for e, hits in found.items():
         n = len({h[2] for h in hits})
         k, w, pg = max(hits, key=lambda h: score(e, h[0], h[1], site, 1))
         res.append({"email": e, "score": score(e, k, w, site, n), "source": k, "where": w, "page": pg})
-    return sorted(res, key=lambda x: -x["score"])
+    return sorted(res, key=lambda x: -x["score"]), len(pages)
 
 
 HITS = defaultdict(deque)
@@ -233,10 +239,10 @@ def api_find():
     url = ((request.get_json(silent=True) or {}).get("url") or "").strip()
     if not url:
         return jsonify(error="URL likhein."), 400
-    res = find(url)
-    if res is None:
-        return jsonify(error="Site khul nahi saki ya URL galat hai."), 400
-    return jsonify(results=res)
+    out = find(url)
+    if out is None:
+        return jsonify(error="Site khul nahi saki (ya site ne bot ko block kiya) ya URL galat hai."), 400
+    return jsonify(results=out[0], checked=out[1])
 
 
 LOGO = """<svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -291,14 +297,14 @@ setTheme(saved||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'ligh
 tb.onclick=()=>setTheme(root.dataset.theme==='dark'?'light':'dark');
 const out=document.getElementById('out'),go=document.getElementById('go');
 const esc=s=>s.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-const label={mailto:'Mailto link',schema:'Site data',text:'Page text'},where={home:'Homepage',contact:'Contact/About',page:'Site page',social:'Social page'};
+const label={mailto:'Mailto link',schema:'Site data',text:'Page text',raw:'Page code'},where={home:'Homepage',contact:'Contact/About',page:'Site page',social:'Social page'};
 document.getElementById('f').onsubmit=async e=>{e.preventDefault();
  const url=document.getElementById('u').value.trim();if(!url)return;
  go.disabled=true;out.innerHTML='<div class="msg"><div class="spin"></div>Site check ho rahi hai...</div>';
  try{const r=await fetch('/api/find',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url})});
   const d=await r.json();
   if(!r.ok){out.innerHTML='<div class="msg err">'+esc(d.error||'Error')+'</div>';return}
-  if(!d.results.length){out.innerHTML='<div class="msg">Koi asli email nahi mili. Ho sakta hai site JavaScript se load hoti ho ya email image mein ho.</div>';return}
+  if(!d.results.length){out.innerHTML='<div class="msg">'+d.checked+' pages dekhe, koi email nahi mili. Ho sakta hai site JavaScript se load hoti ho, email image mein ho, ya site ne bot ko block kiya ho.</div>';return}
   const card=(x,i)=>'<div class="item'+(i?'':' best')+'"><div class="info"><div class="mail">'+esc(x.email)+'</div><div class="meta">'+(i?'':'<span class="tag top">Most likely</span>')+'<span class="tag">'+label[x.source]+'</span><span class="tag">'+where[x.where]+'</span><a href="'+esc(x.page)+'" target="_blank" rel="noopener">source</a></div></div><button class="cp" data-e="'+esc(x.email)+'">Copy</button></div>';
   const top=d.results.slice(0,1),rest=d.results.slice(1);
   out.innerHTML=top.map(card).join('')+(rest.length?'<button class="cp" id="more">Baqi '+rest.length+' dikhayein</button><div id="rest" hidden>'+rest.map((x,i)=>card(x,i+1)).join('')+'</div>':'');
