@@ -40,6 +40,7 @@ PATHS = ("/contact", "/contact/", "/contact-us", "/contact-us/", "/contactus", "
          "/about", "/about-us", "/privacy-policy", "/terms", "/support")
 SOCIAL = ("facebook.com", "instagram.com", "linktr.ee", "twitter.com", "x.com")
 FREE = {"gmail.com", "yahoo.com", "outlook.com", "hotmail.com", "icloud.com", "proton.me", "protonmail.com"}
+GENERIC = {"admin", "administrator", "webmaster", "root"}
 
 
 def safe_host(host):
@@ -105,7 +106,7 @@ def extract(html):
     soup, out = BeautifulSoup(html, "html.parser"), []
     for a in soup.find_all("a", href=True):
         if a["href"].lower().startswith("mailto:"):
-            out += [(m, "mailto") for m in EMAIL_RE.findall(a["href"][7:].split("?")[0])]
+            out += [(m, "mailto") for m in EMAIL_RE.findall(unquote(a["href"])[7:].split("?")[0])]
     for t in soup.select("[data-cfemail]"):
         d = decode_cf(t["data-cfemail"])
         if d:
@@ -118,7 +119,7 @@ def extract(html):
     for t in soup(["script", "style", "noscript"]):
         t.decompose()
     out += [(m, "text") for m in EMAIL_RE.findall(deobf(soup.get_text(" ")))]
-    out += [(m, "raw") for m in EMAIL_RE.findall(deobf(html))]  # page code mein chhupi (aakhri sahara)
+    out += [(m, "raw") for m in EMAIL_RE.findall(deobf(htmllib.unescape(html)))]  # page code mein chhupi (aakhri sahara)
     return out
 
 
@@ -169,18 +170,29 @@ def core(d):
 
 
 def related(dom, site):
-    """Email ka domain site ke naam se milta ho (giveawayXYZ.com <-> XYZ.com)."""
+    """Email ka domain site ke naam se milta ho (giveawayXYZ.com <-> XYZ.com). Yeh aksar copy/clone site ki nishani hai."""
     a, b = core(dom), core(site)
     return a == b or (min(len(a), len(b)) >= 6 and (a in b or b in a))
 
 
+def own_domain(dom, site):
+    """Email ka domain bilkul isi site ka hai."""
+    return dom == site or site.endswith("." + dom) or dom.endswith("." + site)
+
+
 def score(email, kind, where, site, n):
-    s = {"mailto": 50, "schema": 40, "text": 20, "raw": 10}[kind] + {"home": 0, "page": 5, "contact": 25, "social": 30}[where]
-    dom, root = email.split("@")[1], ".".join(site.split(".")[-2:])
-    if dom == root or dom.endswith("." + root) or related(dom, site):
-        s += 30
-    elif dom in FREE:
-        s += 20
+    """Asli email ka andaza. Gmail/Yahoo jo admin ne khud likhi ho sab se upar.
+    Site ke naam se milti-julti (lekin alag) domain ki email copy/theme ki ho sakti hai, is liye usay neeche rakha."""
+    s = {"mailto": 50, "schema": 30, "text": 20, "raw": 10}[kind] + {"home": 0, "page": 5, "contact": 25, "social": 30}[where]
+    local, dom = email.split("@")
+    if dom in FREE:
+        s += 35
+    elif own_domain(dom, site):
+        s += 10 + (15 if kind == "mailto" else 0)
+        if local in GENERIC:
+            s -= 10
+    elif related(dom, site):
+        s -= 10  # alag domain, naam milta hai: aksar clone/copy page ki email
     else:
         s -= 15
     return s + min(16, 8 * (n - 1))  # jitni zyada pages par, utni asli
@@ -236,36 +248,66 @@ def article_links(html, base, site):
     return out
 
 
+def node_emails(node):
+    """Ek hissay (node) ke andar ki saari emails: mailto, Cloudflare, visible text."""
+    raw = []
+    for a in node.find_all("a", href=True):
+        h = unquote(a["href"])
+        if h.lower().startswith("mailto:"):
+            raw += EMAIL_RE.findall(h[7:].split("?")[0])
+        elif "email-protection#" in h:
+            raw += EMAIL_RE.findall(decode_cf(h.split("#")[-1]) or "")
+    for t in node.select("[data-cfemail]"):
+        raw += EMAIL_RE.findall(decode_cf(t["data-cfemail"]) or "")
+    raw += EMAIL_RE.findall(deobf(node.get_text(" ")))
+    return raw
+
+
+def kill(soup, selector):
+    total = len(soup.get_text(" ", strip=True)) or 1
+    for t in soup.select(selector):
+        try:
+            if t.name in ("html", "body") or len(t.get_text(" ", strip=True)) > 0.7 * total:
+                continue
+            t.decompose()
+        except Exception:
+            pass
+
+
+def article_scan(html):
+    """Article se emails + saath lagi bahar ki sites. Pehle article ka asli hissa, na mile to poora page (header/footer/sidebar/comments ke baghair)."""
+    soup = BeautifulSoup(html, "html.parser")
+    for t in soup(["script", "style", "noscript"]):
+        t.decompose()
+    cands = soup.find_all(["article", "main"])
+    if cands:
+        body = max(cands, key=lambda c: len(c.get_text(" ")))
+        for t in body("nav"):
+            t.decompose()
+    else:
+        for t in soup(["header", "footer", "nav", "aside"]):
+            t.decompose()
+        body = soup
+    textlen = len(body.get_text(" ", strip=True))
+    raw = node_emails(body)
+    if not [e for e in raw if not is_fake(e.lower())]:
+        # article ka hissa tang ho sakta hai: poora page lein, sirf header/footer/sidebar/comments hata kar
+        s2 = BeautifulSoup(html, "html.parser")
+        for t in s2(["script", "style", "noscript", "header", "footer", "nav", "aside"]):
+            t.decompose()
+        kill(s2, "[class*=comment],[id*=comment],[class*=sidebar],[id*=sidebar],[class*=widget],[id*=widget],[class*=footer],[id*=footer]")
+        raw += node_emails(s2)
+    return body, raw, textlen
+
+
 def scan_articles(posts, site, skip):
     """Har article ke andar ki emails + us ke saath lagi bahar ki sites. Hata di gayi emails ki wajah bhi."""
     out, dbg, lens = [], [], []
     for url, title, html in posts:
         if not html:
             continue
-        soup = BeautifulSoup(html, "html.parser")
-        for t in soup(["script", "style"]):
-            t.decompose()
-        cands = soup.find_all(["article", "main"])
-        if cands:
-            body = max(cands, key=lambda c: len(c.get_text(" ")))
-            for t in body("nav"):
-                t.decompose()
-        else:
-            for t in soup(["header", "footer", "nav", "aside"]):
-                t.decompose()
-            body = soup
-        lens.append(len(body.get_text(" ", strip=True)))
-        raw = []
-        for a in body.find_all("a", href=True):
-            h = unquote(a["href"])
-            if h.lower().startswith("mailto:"):
-                raw += EMAIL_RE.findall(h[7:].split("?")[0])
-            elif "email-protection#" in h:
-                d = decode_cf(h.split("#")[-1])
-                raw += EMAIL_RE.findall(d or "")
-        for t in body.select("[data-cfemail]"):
-            raw += EMAIL_RE.findall(decode_cf(t["data-cfemail"]) or "")
-        raw += EMAIL_RE.findall(deobf(body.get_text(" ")))
+        body, raw, tl = article_scan(html)
+        lens.append(tl)
         emails = []
         for e in dict.fromkeys(x.lower().strip(".,;:") for x in raw):
             if is_fake(e):
@@ -283,16 +325,16 @@ def scan_articles(posts, site, skip):
                 sites.append(d)
         out.append({"title": title or "Article", "url": url, "emails": emails, "sites": sites[:3]})
     n = sum(1 for p in posts if p[2])
-    if n >= 4:  # jo email aksar articles mein ho wo site ki apni hai
+    if n >= 6:  # jo email bohat zyada articles mein ho wo site-wide (footer jaisi) hai
         cnt = defaultdict(int)
         for a in out:
             for e in a["emails"]:
                 cnt[e] += 1
         for a in out:
             for e in a["emails"]:
-                if cnt[e] > n / 2:
+                if cnt[e] > 0.6 * n:
                     dbg.append({"email": e, "why": "aksar articles mein hai (site-wide)", "url": a["url"]})
-            a["emails"] = [e for e in a["emails"] if cnt[e] <= n / 2]
+            a["emails"] = [e for e in a["emails"] if cnt[e] <= 0.6 * n]
         out = [a for a in out if a["emails"]]
     for a in out:
         a["emails"].sort(key=lambda e: e.split("@")[1] not in FREE)
@@ -320,7 +362,7 @@ def find(url):
     cands, seen = [], {url}
 
     def add(u, kind):
-        if u not in seen and len(cands) < 14:
+        if u not in seen and len(cands) < 18:
             seen.add(u)
             cands.append((u, kind))
 
@@ -332,7 +374,7 @@ def find(url):
         add(u, "social")
         if "facebook.com" in u:
             add(u + "/about", "social")
-    ex = ThreadPoolExecutor(max_workers=10)
+    ex = ThreadPoolExecutor(max_workers=16)
     futs = [ex.submit(fetch, c[0]) for c in cands]
     wpf, postf, feedf = ex.submit(wp_pages, root), ex.submit(wp_posts, root), ex.submit(feed_posts, root)
     smf = [ex.submit(fetch, root + sp, True) for sp in SM_PATHS]
@@ -349,7 +391,7 @@ def find(url):
         if (u.rstrip("/") not in skip_u and pa.netloc.removeprefix("www.") == site and not hint_url(pa.path)
                 and not any(x in pa.path.lower() for x in SKIP_PATH) and u not in art_urls):
             art_urls.append(u)
-    art_urls = art_urls[:14]
+    art_urls = art_urls[:20]
     f2 = [ex.submit(fetch, u) for u in art_urls]
     wait(f2, timeout=max(1.5, 8.5 - (time.time() - t0)))
     ex.shutdown(wait=False, cancel_futures=True)
