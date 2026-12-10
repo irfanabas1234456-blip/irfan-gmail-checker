@@ -137,10 +137,23 @@ def wp_pages(root):
         return []
 
 
+def core(d):
+    parts = d.lower().split(".")
+    if len(parts) >= 3 and parts[-2] in {"co", "com", "org", "net", "gov", "edu"}:
+        return parts[-3]
+    return parts[-2] if len(parts) >= 2 else parts[0]
+
+
+def related(dom, site):
+    """Email ka domain site ke naam se milta ho (giveawayXYZ.com <-> XYZ.com)."""
+    a, b = core(dom), core(site)
+    return a == b or (min(len(a), len(b)) >= 6 and (a in b or b in a))
+
+
 def score(email, kind, where, site, n):
     s = {"mailto": 50, "schema": 40, "text": 20}[kind] + {"home": 0, "page": 5, "contact": 25, "social": 30}[where]
     dom, root = email.split("@")[1], ".".join(site.split(".")[-2:])
-    if dom == root or dom.endswith("." + root):
+    if dom == root or dom.endswith("." + root) or related(dom, site):
         s += 30
     elif dom in FREE:
         s += 20
@@ -287,8 +300,8 @@ document.getElementById('f').onsubmit=async e=>{e.preventDefault();
   if(!r.ok){out.innerHTML='<div class="msg err">'+esc(d.error||'Error')+'</div>';return}
   if(!d.results.length){out.innerHTML='<div class="msg">Koi asli email nahi mili. Ho sakta hai site JavaScript se load hoti ho ya email image mein ho.</div>';return}
   const card=(x,i)=>'<div class="item'+(i?'':' best')+'"><div class="info"><div class="mail">'+esc(x.email)+'</div><div class="meta">'+(i?'':'<span class="tag top">Most likely</span>')+'<span class="tag">'+label[x.source]+'</span><span class="tag">'+where[x.where]+'</span><a href="'+esc(x.page)+'" target="_blank" rel="noopener">source</a></div></div><button class="cp" data-e="'+esc(x.email)+'">Copy</button></div>';
-  const top=d.results.slice(0,2),rest=d.results.slice(2);
-  out.innerHTML=top.map(card).join('')+(rest.length?'<button class="cp" id="more">Baqi '+rest.length+' dikhayein</button><div id="rest" hidden>'+rest.map((x,i)=>card(x,i+2)).join('')+'</div>':'');
+  const top=d.results.slice(0,1),rest=d.results.slice(1);
+  out.innerHTML=top.map(card).join('')+(rest.length?'<button class="cp" id="more">Baqi '+rest.length+' dikhayein</button><div id="rest" hidden>'+rest.map((x,i)=>card(x,i+1)).join('')+'</div>':'');
   out.querySelectorAll('.cp[data-e]').forEach(b=>b.onclick=()=>{navigator.clipboard.writeText(b.dataset.e);b.textContent='✓ Copied';setTimeout(()=>b.textContent='Copy',1500)});
   const m=document.getElementById('more');if(m)m.onclick=()=>{document.getElementById('rest').hidden=false;m.remove()};
  }catch(_){out.innerHTML='<div class="msg err">Server se rabta nahi hua.</div>'}finally{go.disabled=false}};
