@@ -6,7 +6,7 @@ Run:      python app.py     ->  browser mein kholein: http://127.0.0.1:5000
 """
 import os, re, json, time, socket, ipaddress
 from collections import defaultdict, deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from urllib.parse import urljoin, urlparse
 
 import requests
@@ -29,7 +29,10 @@ BAD_LOCALS = {"your", "you", "name", "yourname", "youremail", "email", "user", "
               "sample", "john", "johndoe", "jane", "janedoe", "someone", "xxx", "abc", "mail", "example"}
 BAD_SUFFIX = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".css", ".js", ".woff", ".woff2")
 NOREPLY = ("noreply", "no-reply", "donotreply", "do-not-reply", "mailer-daemon")
-HINTS = ("contact", "about", "support", "reach", "connect", "imprint", "impressum", "get-in-touch")
+HINTS = ("contact", "about", "support", "reach", "connect", "imprint", "impressum", "get-in-touch", "advertis", "collab",
+         "partner", "sponsor", "work-with", "business", "media-kit", "press", "hire", "write-for-us", "disclaimer",
+         "disclosure", "privacy", "dmca", "terms", "team", "faq")
+FREE_BAD = {"example", "yourname", "youremail", "yourmail", "email", "name", "username", "your"}
 PATHS = ("/contact", "/contact/", "/contact-us", "/contact-us/", "/contactus", "/contact.html", "/get-in-touch",
          "/about", "/about-us", "/privacy-policy", "/terms", "/support")
 SOCIAL = ("facebook.com", "instagram.com", "linktr.ee", "twitter.com", "x.com")
@@ -84,7 +87,9 @@ def is_fake(e):
     if e.endswith(BAD_SUFFIX) or "@2x" in e or "@3x" in e:
         return True
     local, _, dom = e.partition("@")
-    if not dom or dom in BAD_DOMAINS or local in BAD_LOCALS or local.startswith(NOREPLY):
+    if not dom or dom in BAD_DOMAINS or local.startswith(NOREPLY):
+        return True
+    if local in (FREE_BAD if dom in FREE else BAD_LOCALS):
         return True
     return bool(re.fullmatch(r"[0-9a-f]{16,}", local))
 
@@ -117,7 +122,7 @@ def contact_pages(base, html):
         p = urlparse(full)
         if p.netloc.removeprefix("www.") == host and any(h in (p.path + " " + a.get_text(" ")).lower() for h in HINTS) and full not in urls:
             urls.append(full)
-    return urls[:5]
+    return urls[:8]
 
 
 def social_links(base, html):
@@ -133,7 +138,7 @@ def social_links(base, html):
 def wp_pages(root):
     """WordPress ke pages ka content API se (agar site ne khula rakha ho)."""
     try:
-        r = requests.get(root + "/wp-json/wp/v2/pages?per_page=20&_fields=link,content", headers=HEADERS, timeout=5)
+        r = requests.get(root + "/wp-json/wp/v2/pages?per_page=40&_fields=link,content", headers=HEADERS, timeout=6)
         data = r.json() if r.ok else []
         return [(p.get("link") or root, (p.get("content") or {}).get("rendered", "")) for p in data] if isinstance(data, list) else []
     except Exception:
@@ -180,7 +185,7 @@ def find(url):
     cands, seen = [], {url}
 
     def add(u, kind):
-        if u not in seen and len(cands) < 12:
+        if u not in seen and len(cands) < 14:
             seen.add(u)
             cands.append((u, kind))
 
@@ -192,14 +197,25 @@ def find(url):
         add(u, "social")
         if "facebook.com" in u:
             add(u + "/about", "social")
-    with ThreadPoolExecutor(max_workers=6) as ex:
-        htmls = list(ex.map(lambda c: fetch(c[0]), cands))
+    ex = ThreadPoolExecutor(max_workers=8)  # sab pages ek saath, 7 second ki hadd ke andar
+    futs = [ex.submit(fetch, c[0]) for c in cands]
+    wpf = ex.submit(wp_pages, root)
+    wait(futs + [wpf], timeout=7)
+    ex.shutdown(wait=False, cancel_futures=True)
+    got = lambda f: f.result() if f.done() and not f.cancelled() and f.exception() is None else None
+    htmls, wpl = [got(f) for f in futs], got(wpf) or []
     pages = [(url, home, "home")] + [(u, h, k) for (u, k), h in zip(cands, htmls) if h]
-    for u, content in wp_pages(root):
+    for u, content in wpl:
         if content and u not in seen:
             seen.add(u)
             pages.append((u, content, "contact" if any(h in u.lower() for h in HINTS) else "page"))
 
+    uniq, sig = [], set()
+    for u, h, k in pages:
+        if hash(h) not in sig:
+            sig.add(hash(h))
+            uniq.append((u, h, k))
+    pages = uniq
     found = defaultdict(list)  # email -> [(kind, where, page)]
     for pg, html, where in pages:
         for e, k in extract(html):
@@ -214,7 +230,7 @@ def find(url):
         n = len({h[2] for h in hits})
         k, w, pg = max(hits, key=lambda h: score(e, h[0], h[1], site, 1))
         res.append({"email": e, "score": score(e, k, w, site, n), "source": k, "where": w, "page": pg})
-    return sorted(res, key=lambda x: -x["score"]), len(pages)
+    return sorted(res, key=lambda x: -x["score"]), [p[0] for p in pages]
 
 
 HITS = defaultdict(deque)
@@ -242,7 +258,7 @@ def api_find():
     out = find(url)
     if out is None:
         return jsonify(error="Site khul nahi saki (ya site ne bot ko block kiya) ya URL galat hai."), 400
-    return jsonify(results=out[0], checked=out[1])
+    return jsonify(results=out[0], checked=len(out[1]), pages=out[1])
 
 
 LOGO = """<svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -304,12 +320,14 @@ document.getElementById('f').onsubmit=async e=>{e.preventDefault();
  try{const r=await fetch('/api/find',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url})});
   const d=await r.json();
   if(!r.ok){out.innerHTML='<div class="msg err">'+esc(d.error||'Error')+'</div>';return}
-  if(!d.results.length){out.innerHTML='<div class="msg">'+d.checked+' pages dekhe, koi email nahi mili. Ho sakta hai site JavaScript se load hoti ho, email image mein ho, ya site ne bot ko block kiya ho.</div>';return}
+  const pg='<details class="msg"><summary>'+d.pages.length+' alag pages dekhe gaye (dekhne ke liye click karein)</summary>'+d.pages.map(u=>'<div><a href="'+esc(u)+'" target="_blank" rel="noopener">'+esc(u)+'</a></div>').join('')+'</details>';
+  if(!d.results.length){out.innerHTML='<div class="msg">In pages mein koi email nahi mili. Agar email page par nazar aati hai to shayad woh JavaScript ya image se aa rahi hai.</div>'+pg;return}
   const card=(x,i)=>'<div class="item'+(i?'':' best')+'"><div class="info"><div class="mail">'+esc(x.email)+'</div><div class="meta">'+(i?'':'<span class="tag top">Most likely</span>')+'<span class="tag">'+label[x.source]+'</span><span class="tag">'+where[x.where]+'</span><a href="'+esc(x.page)+'" target="_blank" rel="noopener">source</a></div></div><button class="cp" data-e="'+esc(x.email)+'">Copy</button></div>';
   const top=d.results.slice(0,1),rest=d.results.slice(1);
   out.innerHTML=top.map(card).join('')+(rest.length?'<button class="cp" id="more">Baqi '+rest.length+' dikhayein</button><div id="rest" hidden>'+rest.map((x,i)=>card(x,i+1)).join('')+'</div>':'');
   out.querySelectorAll('.cp[data-e]').forEach(b=>b.onclick=()=>{navigator.clipboard.writeText(b.dataset.e);b.textContent='✓ Copied';setTimeout(()=>b.textContent='Copy',1500)});
   const m=document.getElementById('more');if(m)m.onclick=()=>{document.getElementById('rest').hidden=false;m.remove()};
+  out.insertAdjacentHTML('beforeend',pg);
  }catch(_){out.innerHTML='<div class="msg err">Server se rabta nahi hua.</div>'}finally{go.disabled=false}};
 </script></body></html>"""
 
