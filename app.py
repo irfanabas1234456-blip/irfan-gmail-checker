@@ -6,6 +6,7 @@ Run:      python app.py     ->  browser mein kholein: http://127.0.0.1:5000
 """
 import os, re, json, time, socket, ipaddress
 import html as htmllib
+from datetime import date
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, wait
 from urllib.parse import urljoin, urlparse, unquote
@@ -44,6 +45,11 @@ COMMON = ("wikipedia.org", "youtube.com", "youtu.be", "google.com", "goo.gl", "a
           "bit.ly", "medium.com", "t.co")
 FREE = {"gmail.com", "yahoo.com", "outlook.com", "hotmail.com", "icloud.com", "proton.me", "protonmail.com"}
 GENERIC = {"admin", "administrator", "webmaster", "root"}
+SUS_TLD = {"xyz", "top", "click", "loan", "work", "gq", "tk", "ml", "cf", "ga", "icu", "buzz", "rest", "monster", "cyou", "sbs", "bond", "cfd"}
+SPAM_WORDS = ("casino", "betting", "bet365", "slot gacor", "viagra", "cialis", "payday loan", "porn", "escort", "replica watches",
+              "buy followers", "essay writing", "forex signals", "adult dating", "online pharmacy")
+GUEST_WORDS = ("write for us", "guest post", "sponsored post", "paid post", "submit a guest", "advertise with us")
+AGE_CACHE = {}
 
 
 def safe_host(host):
@@ -378,6 +384,136 @@ def rank(pages, site):
     return res, found, uniq
 
 
+def reg_domain(site):
+    p = site.split(".")
+    if len(p) >= 3 and p[-2] in {"co", "com", "org", "net", "gov", "edu", "ac"} and len(p[-1]) == 2:
+        return ".".join(p[-3:])
+    return ".".join(p[-2:])
+
+
+def domain_age(site):
+    """Domain kab register hui: RDAP se, na mile to Internet Archive ki pehli copy se."""
+    d = reg_domain(site)
+    if d in AGE_CACHE:
+        return AGE_CACHE[d]
+    info = {"domain": d, "created": None, "expires": None, "registrar": None, "source": None, "days": None, "text": None}
+    try:
+        r = requests.get("https://rdap.org/domain/" + d, headers={"Accept": "application/rdap+json", "User-Agent": HEADERS["User-Agent"]}, timeout=6)
+        if r.ok:
+            j = r.json()
+            for ev in j.get("events", []):
+                if ev.get("eventAction") == "registration":
+                    info["created"] = (ev.get("eventDate") or "")[:10] or None
+                elif ev.get("eventAction") == "expiration":
+                    info["expires"] = (ev.get("eventDate") or "")[:10] or None
+            for ent in j.get("entities", []):
+                if "registrar" in ent.get("roles", []):
+                    for item in (ent.get("vcardArray") or [None, []])[1]:
+                        if item[0] == "fn":
+                            info["registrar"] = item[3]
+            if info["created"]:
+                info["source"] = "RDAP (domain registry ka record)"
+    except Exception:
+        pass
+    if not info["created"]:
+        try:
+            r = requests.get("https://web.archive.org/cdx/search/cdx", params={"url": d, "limit": 1, "output": "json", "fl": "timestamp"},
+                             headers=HEADERS, timeout=6)
+            rows = r.json() if r.ok else []
+            if len(rows) > 1:
+                ts = rows[1][0]
+                info["created"] = f"{ts[:4]}-{ts[4:6]}-{ts[6:8]}"
+                info["source"] = "Internet Archive (site pehli baar yahan nazar aayi, domain is se purani bhi ho sakti hai)"
+        except Exception:
+            pass
+    if info["created"]:
+        try:
+            days = max((date.today() - date.fromisoformat(info["created"])).days, 0)
+            info["days"] = days
+            y, m = divmod(days // 30, 12)
+            info["text"] = (f"{y} saal " if y else "") + (f"{m} mahine" if (y or m) else f"{days} din")
+            AGE_CACHE[d] = info
+        except ValueError:
+            info["created"] = None
+    return info
+
+
+def ext_links_avg(posts, site):
+    """Articles mein ausat kitni alag bahar ki sites ke links hain (har article mein dohrane wale links hata kar)."""
+    sets = []
+    for _, _, h in posts:
+        if not h:
+            continue
+        doms = set()
+        for d in re.findall(r"href=[\"']https?://([^/\"'?#]+)", h):
+            d = d.lower().removeprefix("www.")
+            if d != site and not d.endswith("." + site) and not any(d == x or d.endswith("." + x) for x in SOCIAL) and not is_common(d):
+                doms.add(d)
+        sets.append(doms)
+    if not sets:
+        return 0
+    if len(sets) >= 4:
+        freq = defaultdict(int)
+        for st in sets:
+            for d in st:
+                freq[d] += 1
+        sets = [{d for d in st if freq[d] <= 0.5 * len(sets)} for st in sets]
+    return sum(len(st) for st in sets) / len(sets)
+
+
+def spam_report(site, scheme, home, pages, posts, res, age):
+    """IRFAN ka apna spam/risk andaza (Moz ka Spam Score nahi). Jitna zyada number, utna zyada khatra."""
+    pts, why = 10, []
+
+    def add(p, t):
+        nonlocal pts
+        pts += p
+        why.append({"t": t, "p": p})
+
+    days = (age or {}).get("days")
+    if days is None:
+        add(8, "Domain ki umar maloom nahi hui")
+    elif days < 365:
+        add(25, "Domain 1 saal se nayi hai")
+    elif days < 730:
+        add(12, "Domain 2 saal se kam purani hai")
+    elif days >= 5 * 365:
+        add(-10, "Domain 5 saal se purani hai")
+    else:
+        add(-4, "Domain 2 se 5 saal purani hai")
+    tld = site.rsplit(".", 1)[-1]
+    if tld in SUS_TLD:
+        add(15, f".{tld} jaisi domains par spam zyada hota hai")
+    if scheme != "https":
+        add(10, "Site HTTPS (secure) nahi")
+    soup = BeautifulSoup(home, "html.parser")
+    for t in soup(["script", "style", "noscript"]):
+        t.decompose()
+    text = soup.get_text(" ").lower()
+    hits = [w for w in SPAM_WORDS if w in text]
+    if hits:
+        add(min(30, 10 * len(hits)), "Shak wale alfaaz homepage par: " + ", ".join(hits[:4]))
+    low = " ".join(h.lower() for _, h, _ in pages)[:600000]
+    g = [w for w in GUEST_WORDS if w in low]
+    if g:
+        add(10, "Guest/sponsored post ki baat likhi hai (" + g[0] + ")")
+    avg = ext_links_avg(posts, site)
+    if avg >= 3:
+        add(15, f"Articles mein ausat {avg:.1f} bahar ke links (link bechne jaisa)")
+    elif avg >= 2:
+        add(8, f"Articles mein ausat {avg:.1f} bahar ke links")
+    if len(text) < 500:
+        add(10, "Homepage par bohat kam content")
+    if not any(k == "contact" for _, _, k in pages):
+        add(10, "Contact/About page nahi mila")
+    if not res:
+        add(8, "Koi contact email nahi mili")
+    elif any(own_domain(r["email"].split("@")[1], site) for r in res):
+        add(-5, "Site ki apni domain ki email maujood hai")
+    pts = max(0, min(100, pts))
+    return {"score": pts, "level": "low" if pts < 25 else "medium" if pts < 50 else "high", "reasons": why}
+
+
 def find(url):
     if not url.startswith("http"):
         url = "https://" + url
@@ -407,6 +543,7 @@ def find(url):
         if "facebook.com" in u:
             add(u + "/about", "social")
     ex = ThreadPoolExecutor(max_workers=16)
+    agef = ex.submit(domain_age, site)
     futs = [ex.submit(fetch, c[0]) for c in cands]
     wpf, postf, feedf = ex.submit(wp_pages, root), ex.submit(wp_posts, root), ex.submit(feed_posts, root)
     smf = [ex.submit(fetch, root + sp, True) for sp in SM_PATHS]
@@ -426,7 +563,9 @@ def find(url):
     art_urls = art_urls[:20]
     f2 = [ex.submit(fetch, u) for u in art_urls]
     wait(f2, timeout=max(1.5, 8.5 - (time.time() - t0)))
+    wait([agef], timeout=3)
     ex.shutdown(wait=False, cancel_futures=True)
+    age = got(agef) or {"domain": reg_domain(site), "created": None}
     for u, f in zip(art_urls, f2):
         h = got(f)
         if h:
@@ -439,7 +578,7 @@ def find(url):
 
     res, found, pages = rank(pages, site)
     arts, dbg, info = scan_articles(posts, site, set(found))
-    return res, [p[0] for p in pages], arts, len(posts), dbg, info
+    return res, [p[0] for p in pages], arts, len(posts), dbg, info, age, spam_report(site, pu.scheme, home, pages, posts, res, age)
 
 
 def quick_emails(url):
@@ -513,7 +652,7 @@ def api_find():
     out = find(url)
     if out is None:
         return jsonify(error="Site khul nahi saki (ya site ne bot ko block kiya) ya URL galat hai."), 400
-    return jsonify(results=out[0], checked=len(out[1]), pages=out[1], articles=out[2], art_checked=out[3], dropped=out[4], art_info=out[5])
+    return jsonify(results=out[0], checked=len(out[1]), pages=out[1], articles=out[2], art_checked=out[3], dropped=out[4], art_info=out[5], age=out[6], spam=out[7])
 
 
 @app.post("/api/client")
@@ -530,50 +669,80 @@ def api_client():
 
 
 LOGO = """<svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#6366f1"/><stop offset="1" stop-color="#06b6d4"/></linearGradient></defs>
+<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#e9cd7f"/><stop offset="1" stop-color="#a97806"/></linearGradient></defs>
 <rect width="64" height="64" rx="16" fill="url(#g)"/>
-<rect x="12" y="19" width="40" height="28" rx="6" fill="none" stroke="#fff" stroke-width="3.5"/>
-<path d="M14 23l18 13 18-13" fill="none" stroke="#fff" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
-<circle cx="50" cy="16" r="7" fill="#fbbf24" stroke="#fff" stroke-width="2.5"/>
-<path d="M50 12.5v7M47.5 12.5h5M47.5 19.5h5" stroke="#78350f" stroke-width="1.8" stroke-linecap="round"/></svg>"""
+<rect x="12" y="19" width="40" height="28" rx="6" fill="none" stroke="#1b1405" stroke-width="3.5"/>
+<path d="M14 23l18 13 18-13" fill="none" stroke="#1b1405" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="50" cy="16" r="7" fill="#1b1405" stroke="#f6e7b4" stroke-width="2"/>
+<path d="M50 12.5v7M47.5 12.5h5M47.5 19.5h5" stroke="#e9cd7f" stroke-width="1.8" stroke-linecap="round"/></svg>"""
 
 PAGE = """<!doctype html><html lang="ur"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>IRFAN Email Finder</title><link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Playfair+Display:wght@600;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
 <style>
-:root{--bg:#f4f6fb;--card:#fff;--text:#0f172a;--muted:#64748b;--line:#e2e8f0;--acc:#6366f1;--acc2:#06b6d4;--ok:#16a34a;--shadow:0 10px 30px rgba(99,102,241,.12)}
-:root[data-theme=dark]{--bg:#0b1020;--card:#131a2e;--text:#e8ecf8;--muted:#94a3b8;--line:#253050;--shadow:0 10px 30px rgba(0,0,0,.45)}
+:root{--bg:#faf7f0;--card:#fff;--text:#1c1710;--muted:#7a6f5c;--line:#eadfc6;--acc:#a97806;--acc2:#e9cd7f;--gold:linear-gradient(135deg,#a97806,#e9cd7f);--ink:#1b1405;--ok:#2f7d4f;--shadow:0 14px 34px rgba(120,90,20,.13);--serif:"Playfair Display",Georgia,"Times New Roman",serif}
+:root[data-theme=dark]{--bg:#0b0b0e;--card:#15151b;--text:#f3ecd9;--muted:#a79d86;--line:#2e2a1d;--acc:#e0bb5a;--shadow:0 14px 34px rgba(0,0,0,.55)}
 *{box-sizing:border-box}body{margin:0;font-family:Inter,system-ui,Segoe UI,Arial,sans-serif;background:var(--bg);color:var(--text);transition:background .3s,color .3s;min-height:100vh}
-body::before{content:"";position:fixed;inset:0;background:radial-gradient(600px 300px at 15% -5%,rgba(99,102,241,.25),transparent),radial-gradient(500px 300px at 90% 0%,rgba(6,182,212,.22),transparent);pointer-events:none}
-.wrap{position:relative;max-width:760px;margin:0 auto;padding:24px 18px 60px}
-header{display:flex;align-items:center;justify-content:space-between;margin-bottom:46px}
-.brand{display:flex;align-items:center;gap:12px}.brand svg{width:46px;height:46px;filter:drop-shadow(0 6px 10px rgba(99,102,241,.4))}
-.brand b{font-size:26px;letter-spacing:5px;background:linear-gradient(90deg,var(--acc),var(--acc2));-webkit-background-clip:text;background-clip:text;color:transparent}
-.brand small{display:block;color:var(--muted);font-size:11px;letter-spacing:2px;margin-top:-2px}
-#theme{border:1px solid var(--line);background:var(--card);color:var(--text);border-radius:999px;padding:9px 14px;cursor:pointer;font-size:14px;box-shadow:var(--shadow)}
-h1{text-align:center;font-size:clamp(26px,5vw,38px);margin:0 0 8px}p.sub{text-align:center;color:var(--muted);margin:0 0 28px}
-.box{display:flex;gap:10px;background:var(--card);border:1px solid var(--line);padding:10px;border-radius:18px;box-shadow:var(--shadow)}
+body::before{content:"";position:fixed;inset:0;background:radial-gradient(620px 320px at 12% -8%,rgba(233,205,127,.35),transparent),radial-gradient(520px 300px at 95% 0%,rgba(169,120,6,.18),transparent);pointer-events:none}
+.wrap{position:relative;max-width:780px;margin:0 auto;padding:24px 18px 60px}
+header{display:flex;align-items:center;justify-content:space-between;margin-bottom:40px}
+.brand{display:flex;align-items:center;gap:12px}.brand svg{width:48px;height:48px;filter:drop-shadow(0 8px 12px rgba(169,120,6,.35))}
+.brand b{font-family:var(--serif);font-size:28px;letter-spacing:6px;background:var(--gold);-webkit-background-clip:text;background-clip:text;color:transparent}
+.brand small{display:block;color:var(--muted);font-size:10px;letter-spacing:3px;margin-top:-2px}
+#theme{border:1px solid var(--line);background:var(--card);color:var(--text);border-radius:999px;padding:9px 15px;cursor:pointer;font-size:14px;box-shadow:var(--shadow)}
+h1{font-family:var(--serif);text-align:center;font-size:clamp(28px,5.4vw,42px);margin:0 0 8px;font-weight:700}p.sub{text-align:center;color:var(--muted);margin:0 0 26px;letter-spacing:.3px}
+.box{display:flex;gap:10px;background:var(--card);border:1px solid var(--line);padding:9px;border-radius:18px;box-shadow:var(--shadow)}
 .box input{flex:1;border:0;outline:0;background:transparent;color:var(--text);font-size:16px;padding:10px 12px;min-width:0}
-.box button{border:0;border-radius:12px;padding:12px 22px;font-weight:700;color:#fff;cursor:pointer;background:linear-gradient(90deg,var(--acc),var(--acc2));font-size:15px}
+.box button{border:0;border-radius:12px;padding:12px 24px;font-weight:700;color:var(--ink);cursor:pointer;background:var(--gold);font-size:15px;letter-spacing:.3px}
 .box button:disabled{opacity:.6;cursor:wait}
-#out,#rest,#arts{margin-top:26px;display:grid;gap:12px}#rest{margin-top:0}[hidden]{display:none!important}.tabs{display:flex;gap:8px;margin-top:22px}.tab{flex:1;border:1px solid var(--line);background:var(--card);color:var(--text);border-radius:12px;padding:10px;cursor:pointer;font-weight:600}.tab.on{background:linear-gradient(90deg,var(--acc),var(--acc2));color:#fff;border-color:transparent}
-.msg{text-align:center;color:var(--muted);padding:18px}.err{color:#ef4444}
+.boxes{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:20px}
+.bx{text-align:left;background:var(--card);color:var(--text);border:1px solid var(--line);border-radius:18px;padding:14px 14px 13px;cursor:pointer;box-shadow:var(--shadow);transition:.25s;font-family:inherit}
+.bx .n{font-family:var(--serif);font-size:22px;color:var(--acc);display:block;line-height:1}.bx b{display:block;margin-top:8px;font-size:15px}.bx small{color:var(--muted);font-size:11.5px}
+.bx.on{border-color:var(--acc);box-shadow:0 0 0 2px rgba(169,120,6,.28),var(--shadow);transform:translateY(-2px)}
+section{margin-top:24px}[hidden]{display:none!important}
+#out,#rest,#arts{margin-top:18px;display:grid;gap:12px}#rest{margin-top:0}
+.tabs{display:flex;gap:8px}.tab{flex:1;border:1px solid var(--line);background:var(--card);color:var(--text);border-radius:12px;padding:10px;cursor:pointer;font-weight:600;font-family:inherit}.tab.on{background:var(--gold);color:var(--ink);border-color:transparent}
+.msg{text-align:center;color:var(--muted);padding:18px}.err{color:#d64545}
 .item{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:14px 16px;display:flex;align-items:center;gap:12px;box-shadow:var(--shadow);animation:up .35s ease both}
-.item.best{border-color:var(--acc);box-shadow:0 0 0 2px rgba(99,102,241,.25),var(--shadow)}
+.item.best{border-color:var(--acc);box-shadow:0 0 0 2px rgba(169,120,6,.25),var(--shadow)}
 .info{flex:1;min-width:0}.mail{font-weight:700;font-size:16px;word-break:break-all}
 .meta{color:var(--muted);font-size:12px;margin-top:4px;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
-.tag{background:rgba(99,102,241,.14);color:var(--acc);border-radius:999px;padding:2px 9px;font-weight:600}.tag.top{background:rgba(22,163,74,.15);color:var(--ok)}
-.meta a{color:var(--muted)}.cp{border:1px solid var(--line);background:transparent;color:var(--text);border-radius:10px;padding:8px 12px;cursor:pointer}
+.tag{background:rgba(169,120,6,.13);color:var(--acc);border-radius:999px;padding:2px 9px;font-weight:600;text-decoration:none}.tag.top{background:rgba(47,125,79,.15);color:var(--ok)}
+.meta a{color:var(--muted)}.cp{border:1px solid var(--line);background:transparent;color:var(--text);border-radius:10px;padding:8px 12px;cursor:pointer;font-family:inherit}
 .client{font-size:13px;margin-top:8px;color:var(--muted);display:flex;gap:8px;flex-wrap:wrap;align-items:center}.client b{color:var(--text);word-break:break-all}.client .cp{padding:3px 9px;font-size:12px}
+.hero{background:var(--card);border:1px solid var(--line);border-radius:20px;padding:26px 16px;text-align:center;box-shadow:var(--shadow)}
+.big{font-family:var(--serif);font-size:clamp(34px,8vw,52px);font-weight:700;background:var(--gold);-webkit-background-clip:text;background-clip:text;color:transparent}
+.cap{color:var(--muted);font-size:13px;margin-top:4px}
+.bands{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:14px}
+.band{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:10px 6px;text-align:center;opacity:.55}.band b{display:block;font-size:14px}.band small{color:var(--muted);font-size:11px}
+.band.on{opacity:1;border-color:var(--acc);background:var(--gold);color:var(--ink);box-shadow:var(--shadow)}.band.on small{color:var(--ink)}
+.rows{background:var(--card);border:1px solid var(--line);border-radius:16px;margin-top:14px;box-shadow:var(--shadow)}
+.rows>div{display:flex;justify-content:space-between;gap:14px;padding:12px 16px;border-bottom:1px solid var(--line);font-size:14px}.rows>div:last-child{border:0}
+.rows span{color:var(--muted)}.rows b{text-align:right;word-break:break-word}.bad{color:#d64545}.good{color:#2f9e5f}
+.levels{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+.lv{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px 8px;text-align:center;opacity:.5}.lv b{display:block;font-family:var(--serif);font-size:20px}.lv small{color:var(--muted)}
+.lv.on{opacity:1;color:#fff;border-color:transparent;box-shadow:var(--shadow)}.lv.on small{color:#fff}
+.lv.low.on{background:linear-gradient(135deg,#2f9e5f,#5fc98a)}.lv.medium.on{background:linear-gradient(135deg,#d99a1a,#f1c75b)}.lv.high.on{background:linear-gradient(135deg,#c93a3a,#ef6b6b)}
+.meter{height:10px;background:var(--line);border-radius:999px;margin:16px 0 8px;overflow:hidden}.meter i{display:block;height:100%;border-radius:999px;background:var(--gold)}
+.note{color:var(--muted);font-size:12px;text-align:center;margin:14px 6px 0}
 .spin{width:22px;height:22px;border:3px solid var(--line);border-top-color:var(--acc);border-radius:50%;animation:r .8s linear infinite;margin:0 auto 8px}
 @keyframes r{to{transform:rotate(360deg)}}@keyframes up{from{opacity:0;transform:translateY(8px)}}
-footer{text-align:center;color:var(--muted);font-size:12px;margin-top:40px}
+footer{text-align:center;color:var(--muted);font-size:12px;margin-top:40px;letter-spacing:.4px}
 </style></head><body><div class="wrap">
 <header><div class="brand">__LOGO__<div><b>IRFAN</b><small>EMAIL FINDER</small></div></div>
 <button id="theme" aria-label="Theme">🌙 Night</button></header>
-<h1>Website ki asli email nikalein</h1><p class="sub">URL daalein, fake aur placeholder emails khud hat jayengi.</p>
+<h1>Website ki asli pehchan</h1><p class="sub">Asli email · Domain ki umar · Spam ka andaza</p>
 <form class="box" id="f"><input id="u" placeholder="example.com" autocomplete="off" autofocus><button id="go">Search</button></form>
-<div class="tabs" id="tabs" hidden><button type="button" class="tab on" data-t="out">Site ki Gmail</button><button type="button" class="tab" data-t="arts" id="tarts">Articles mein</button></div><div id="out"></div><div id="arts" hidden></div><footer>© IRFAN · Sirf jayaz business contact ke liye istemal karein</footer></div>
+<div class="boxes" id="boxes">
+<button type="button" class="bx on" data-p="p1"><span class="n">01</span><b>Gmail Finder</b><small>Site aur articles</small></button>
+<button type="button" class="bx" data-p="p2"><span class="n">02</span><b>Domain Age</b><small>Kitni purani hai</small></button>
+<button type="button" class="bx" data-p="p3"><span class="n">03</span><b>Spam Score</b><small>Low · Medium · High</small></button></div>
+<section id="p1"><div class="tabs" id="tabs" hidden><button type="button" class="tab on" data-t="out">Site ki Gmail</button><button type="button" class="tab" data-t="arts" id="tarts">Articles mein</button></div>
+<div id="out"><div class="msg">Upar URL daal kar Search dabayein.</div></div><div id="arts" hidden></div></section>
+<section id="p2" hidden><div class="msg">Upar URL daal kar Search dabayein, phir yahan domain ki umar nazar aayegi.</div></section>
+<section id="p3" hidden><div class="msg">Upar URL daal kar Search dabayein, phir yahan spam ka andaza nazar aayega.</div></section>
+<footer>© IRFAN · Sirf jayaz business contact ke liye istemal karein</footer></div>
 <script>
 const root=document.documentElement,tb=document.getElementById('theme');
 function setTheme(t){root.dataset.theme=t;tb.textContent=t==='dark'?'☀️ Day':'🌙 Night';try{localStorage.setItem('irfan-theme',t)}catch(e){}}
@@ -581,17 +750,30 @@ let saved=null;try{saved=localStorage.getItem('irfan-theme')}catch(e){}
 setTheme(saved||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'));
 tb.onclick=()=>setTheme(root.dataset.theme==='dark'?'light':'dark');
 const out=document.getElementById('out'),go=document.getElementById('go');
+const showPanel=p=>{document.querySelectorAll('.bx').forEach(b=>b.classList.toggle('on',b.dataset.p===p));['p1','p2','p3'].forEach(i=>document.getElementById(i).hidden=i!==p)};
+document.getElementById('boxes').onclick=e=>{const b=e.target.closest('.bx');if(b)showPanel(b.dataset.p)};
 const showTab=t=>{document.querySelectorAll('.tab').forEach(b=>b.classList.toggle('on',b.dataset.t===t));document.getElementById('out').hidden=t!=='out';document.getElementById('arts').hidden=t!=='arts'};
 document.getElementById('tabs').onclick=e=>{if(e.target.dataset.t)showTab(e.target.dataset.t)};
-const esc=s=>s.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const bindCopy=b=>b.onclick=()=>{navigator.clipboard.writeText(b.dataset.e);b.textContent='✓ Copied';setTimeout(()=>b.textContent='Copy',1500)};
 const label={mailto:'Mailto link',schema:'Site data',text:'Page text',raw:'Page code'},where={home:'Homepage',contact:'Contact/About',page:'Site page',social:'Social page'};
+function renderAge(a){const el=document.getElementById('p2');
+ if(!a||!a.created){el.innerHTML='<div class="msg">Is domain'+(a&&a.domain?' ('+esc(a.domain)+')':'')+' ki umar maloom nahi ho saki. Kuch domains (jaise .pk) ka public record nahi hota.</div>';return}
+ const y=a.days/365,bands=[['Nayi','1 saal se kam',y<1],['Jawan','1-3 saal',y>=1&&y<3],['Qaaim','3-7 saal',y>=3&&y<7],['Purani','7+ saal',y>=7]];
+ el.innerHTML='<div class="hero"><div class="big">'+esc(a.text)+'</div><div class="cap">'+esc(a.domain)+' ki umar</div></div><div class="bands">'+bands.map(b=>'<div class="band'+(b[2]?' on':'')+'"><b>'+b[0]+'</b><small>'+b[1]+'</small></div>').join('')+'</div><div class="rows"><div><span>Register hui</span><b>'+esc(a.created)+'</b></div>'+(a.expires?'<div><span>Expire hogi</span><b>'+esc(a.expires)+'</b></div>':'')+(a.registrar?'<div><span>Registrar</span><b>'+esc(a.registrar)+'</b></div>':'')+'<div><span>Zariya</span><b>'+esc(a.source)+'</b></div></div>'}
+function renderSpam(s){const el=document.getElementById('p3');
+ if(!s){el.innerHTML='<div class="msg">Andaza nahi ban saka.</div>';return}
+ const L=[['low','Low','Kam khatra'],['medium','Medium','Darmiyana'],['high','High','Zyada khatra']];
+ el.innerHTML='<div class="levels">'+L.map(x=>'<div class="lv '+x[0]+(s.level===x[0]?' on':'')+'"><b>'+x[1]+'</b><small>'+x[2]+'</small></div>').join('')+'</div><div class="meter"><i style="width:'+s.score+'%"></i></div><div class="cap" style="text-align:center">Andaza: <b>'+s.score+' / 100</b> (jitna zyada, utna zyada khatra)</div><div class="rows">'+s.reasons.map(r=>'<div><span>'+esc(r.t)+'</span><b class="'+(r.p>0?'bad':'good')+'">'+(r.p>0?'+':'')+r.p+'</b></div>').join('')+'</div><p class="note">Yeh IRFAN ka apna andaza hai (domain ki umar, domain ka naam, content aur articles ke links se). Moz wala Spam Score nahi, woh Moz ka private number hai.</p>'}
 document.getElementById('f').onsubmit=async e=>{e.preventDefault();
  const url=document.getElementById('u').value.trim();if(!url)return;
- go.disabled=true;showTab('out');out.innerHTML='<div class="msg"><div class="spin"></div>Site check ho rahi hai...</div>';
+ go.disabled=true;showPanel('p1');showTab('out');document.getElementById('tabs').hidden=true;document.getElementById('arts').innerHTML='';
+ ['p2','p3'].forEach(i=>document.getElementById(i).innerHTML='<div class="msg"><div class="spin"></div>Check ho raha hai...</div>');
+ out.innerHTML='<div class="msg"><div class="spin"></div>Site check ho rahi hai...</div>';
  try{const r=await fetch('/api/find',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url})});
   const d=await r.json();
-  if(!r.ok){out.innerHTML='<div class="msg err">'+esc(d.error||'Error')+'</div>';return}
+  if(!r.ok){out.innerHTML='<div class="msg err">'+esc(d.error||'Error')+'</div>';['p2','p3'].forEach(i=>document.getElementById(i).innerHTML='<div class="msg">Site check nahi ho saki.</div>');return}
+  renderAge(d.age);renderSpam(d.spam);
   const A=d.articles||[],items=[];
   A.forEach(a=>a.emails.forEach(e=>items.push({e,a})));
   document.getElementById('tabs').hidden=false;
