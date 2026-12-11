@@ -129,7 +129,8 @@ def extract(html):
     for t in soup(["script", "style", "noscript"]):
         t.decompose()
     out += [(m, "text") for m in EMAIL_RE.findall(deobf(soup.get_text(" ")))]
-    out += [(m, "raw") for m in EMAIL_RE.findall(deobf(htmllib.unescape(html)))]  # page code mein chhupi (aakhri sahara)
+    rawtxt = htmllib.unescape(html).replace("\\u0040", "@").replace("\\u002F", "/").replace("%40", "@")
+    out += [(m, "raw") for m in EMAIL_RE.findall(deobf(rawtxt))]  # page code mein chhupi (aakhri sahara)
     return out
 
 
@@ -159,7 +160,22 @@ def social_links(base, html):
         d = urlparse(h).netloc.removeprefix("www.")
         if d in SOCIAL and len(urlparse(h).path) > 1 and not re.search(r"/(sharer|share|intent|dialog|plugins)", h) and h not in out:
             out.append(h)
-    return out[:3]
+    return out[:5]
+
+
+SOC_NAMES = {"linkedin.com": "LinkedIn", "facebook.com": "Facebook", "instagram.com": "Instagram",
+             "linktr.ee": "Linktree", "twitter.com": "Twitter", "x.com": "X"}
+
+
+def social_urls(u):
+    """Ek social link ke public (bina login) variants."""
+    out = [u]
+    if "facebook.com" in u:
+        p = urlparse(u).path.rstrip("/")
+        out += [u + "/about", "https://m.facebook.com" + p, "https://mbasic.facebook.com" + p + "/about"]
+    elif "linkedin.com" in u:
+        out.append(u.rstrip("/") + "/about/")
+    return out
 
 
 def wp_pages(root):
@@ -529,24 +545,24 @@ def find(url):
     home = fetch(url)
     if home is None:
         age = domain_age(site)
-        return [], [], [], 0, [], "Site ne bot ko block kiya ya khul nahi saki, is liye sirf domain ki umar check hui.", age, None
+        return [], [], [], 0, [], "Site ne bot ko block kiya ya khul nahi saki, is liye sirf domain ki umar check hui.", age, None, []
 
     cands, seen = [], {url}
 
     def add(u, kind):
-        if u not in seen and len(cands) < 26:
+        if u not in seen and len(cands) < 40:
             seen.add(u)
             cands.append((u, kind))
 
+    home_socials = social_links(url, home)
     for u in contact_pages(url, home):
         add(u, "contact")
+    for u in home_socials:  # social pehle, taake jagah ki wajah se chhoot na jayen
+        for v in social_urls(u):
+            add(v, "social")
     for path in PATHS:
         add(root + path, "contact")
-    for u in social_links(url, home):
-        add(u, "social")
-        if "facebook.com" in u:
-            add(u + "/about", "social")
-    ex = ThreadPoolExecutor(max_workers=32)
+    ex = ThreadPoolExecutor(max_workers=40)
     agef = ex.submit(domain_age, site)
     futs = [ex.submit(fetch, c[0]) for c in cands]
     wpf, postf, feedf = ex.submit(wp_pages, root), ex.submit(wp_posts, root), ex.submit(feed_posts, root)
@@ -554,6 +570,19 @@ def find(url):
     wait(futs + smf + [wpf, postf, feedf], timeout=5.5)
     got = lambda f: f.result() if f.done() and not f.cancelled() and f.exception() is None else None
     htmls, wpl = [got(f) for f in futs], got(wpf) or []
+    all_socials = list(home_socials)
+    extra = []
+    for h in htmls:
+        if h:
+            for s2 in social_links(url, h):
+                if s2 not in all_socials:
+                    all_socials.append(s2)
+                    for v in social_urls(s2):
+                        if v not in seen:
+                            seen.add(v)
+                            extra.append((v, ex.submit(fetch, v)))
+    if extra:
+        wait([f for _, f in extra], timeout=3.5)
     posts = list(got(postf) or [])
     feed_items = got(feedf) or []
     sm_urls = [u for f in smf for u in loc_urls(got(f) or "") if not u.endswith(".xml")]
@@ -575,6 +604,13 @@ def find(url):
         if h:
             posts.append((u, page_title(h), h))
     pages = [(url, home, "home")] + [(u, h, k) for (u, k), h in zip(cands, htmls) if h]
+    for u, f in extra:
+        h = got(f)
+        if h:
+            pages.append((u, h, "social"))
+    fetched_u = {p[0] for p in pages}
+    socials = [{"url": u, "name": SOC_NAMES.get(urlparse(u).netloc.removeprefix("www."), "Social"),
+                "ok": any(v in fetched_u for v in social_urls(u))} for u in all_socials]
     for u, content in wpl:
         if content and u not in seen:
             seen.add(u)
@@ -582,7 +618,7 @@ def find(url):
 
     res, found, pages = rank(pages, site)
     arts, dbg, info = scan_articles(posts, site, set(found))
-    return res, [p[0] for p in pages], arts, len(posts), dbg, info, age, spam_report(site, pu.scheme, home, pages, posts, res, age)
+    return res, [p[0] for p in pages], arts, len(posts), dbg, info, age, spam_report(site, pu.scheme, home, pages, posts, res, age), socials
 
 
 def quick_emails(url):
@@ -656,7 +692,7 @@ def api_find():
     out = find(url)
     if out is None:
         return jsonify(error="URL galat hai ya yeh address allowed nahi."), 400
-    return jsonify(results=out[0], checked=len(out[1]), pages=out[1], articles=out[2], art_checked=out[3], dropped=out[4], art_info=out[5], age=out[6], spam=out[7])
+    return jsonify(results=out[0], checked=len(out[1]), pages=out[1], articles=out[2], art_checked=out[3], dropped=out[4], art_info=out[5], age=out[6], spam=out[7], socials=out[8])
 
 
 @app.post("/api/client")
@@ -798,7 +834,9 @@ document.getElementById('f').onsubmit=async e=>{e.preventDefault();
    await Promise.all([worker(),worker(),worker()]);
    document.querySelectorAll('.client').forEach(el=>{if(!el.dataset.done)el.textContent=el.dataset.s+': (limit ki wajah se check nahi hui)'})})();
   const pg='<details class="msg"><summary>'+d.pages.length+' alag pages dekhe gaye (dekhne ke liye click karein)</summary>'+d.pages.map(u=>'<div><a href="'+esc(u)+'" target="_blank" rel="noopener">'+esc(u)+'</a></div>').join('')+'</details>';
-  if(!d.results.length){out.innerHTML='<div class="msg">'+(d.pages.length?'In pages mein koi email nahi mili. Agar email page par nazar aati hai to shayad woh JavaScript ya image se aa rahi hai.':esc(d.art_info||'Site khul nahi saki (shayad site ne bot ko block kiya).'))+'</div>'+(d.pages.length?pg:'');return}
+  if(!d.results.length){const so=(d.socials||[]).map(x=>'<a class="tag" href="'+esc(x.url)+'" target="_blank" rel="noopener">'+esc(x.name)+(x.ok?' (dekha, email nahi mili)':' (login/block, yahan khud dekhein)')+' ↗</a>').join(' ');
+   const gg='<a class="tag" href="https://www.google.com/search?q='+encodeURIComponent('"'+d.age.domain+'" "@gmail.com"')+'" target="_blank" rel="noopener">Google par dhoondein ↗</a>';
+   out.innerHTML='<div class="msg">'+(d.pages.length?'Site ke pages, WordPress pages, articles aur Facebook/LinkedIn/Instagram ke public hisse check kiye, koi email nahi mili. Email shayad image mein hai, JavaScript se aati hai, ya Facebook/LinkedIn ne login maang liya.':esc(d.art_info||'Site khul nahi saki (shayad site ne bot ko block kiya).'))+'</div>'+((so||gg)?'<div class="msg">'+so+' '+gg+'</div>':'')+(d.pages.length?pg:'');return}
   const card=(x,i)=>'<div class="item'+(i?'':' best')+'"><div class="info"><div class="mail">'+esc(x.email)+'</div><div class="meta">'+(i?'':'<span class="tag top">Most likely</span>')+'<span class="tag">'+label[x.source]+'</span><span class="tag">'+where[x.where]+'</span><a href="'+esc(x.page)+'" target="_blank" rel="noopener">source</a></div></div><button class="cp" data-e="'+esc(x.email)+'">Copy</button></div>';
   const top=d.results.slice(0,1),rest=d.results.slice(1);
   out.innerHTML=top.map(card).join('')+(rest.length?'<button class="cp" id="more">Baqi '+rest.length+' dikhayein</button><div id="rest" hidden>'+rest.map((x,i)=>card(x,i+1)).join('')+'</div>':'');
