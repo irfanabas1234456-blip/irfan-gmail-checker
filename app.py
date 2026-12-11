@@ -367,7 +367,7 @@ def rank(pages, site):
             if not is_fake(e):
                 found[e].append((k, where, pg))
     if any(h[0] != "raw" for hits in found.values() for h in hits):  # asli mil gayi to raw hata dein
-        found = {e: [h for h in hits if h[0] != "raw"] for e, hits in found.items()}
+        found = {e: [h for h in hits if h[0] != "raw" or h[1] == "social"] for e, hits in found.items()}  # social page ke code ki email rakhein
         found = {e: h for e, h in found.items() if h}
     res = []
     for e, hits in found.items():
