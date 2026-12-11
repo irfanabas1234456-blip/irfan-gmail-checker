@@ -25,7 +25,7 @@ BAD_DOMAINS = {"example.com", "example.org", "domain.com", "email.com", "yourdom
                "themeforest.net", "envato.com", "elementor.com", "wpbakery.com", "themeisle.com", "wpengine.com",
                "automattic.com", "jetpack.com", "yoast.com", "woocommerce.com", "wpml.org", "gmpg.org",
                "wpbeginner.com", "cloudflare.com", "facebook.com", "fb.com", "instagram.com", "twitter.com",
-               "linktr.ee", "wix.com", "squarespace.com", "shopify.com", "weebly.com", "godaddysites.com"}
+               "linkedin.com", "linktr.ee", "wix.com", "squarespace.com", "shopify.com", "weebly.com", "godaddysites.com"}
 BAD_LOCALS = {"your", "you", "name", "yourname", "youremail", "email", "user", "username", "test", "demo",
               "sample", "john", "johndoe", "jane", "janedoe", "someone", "xxx", "abc", "mail", "example"}
 BAD_SUFFIX = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".css", ".js", ".woff", ".woff2")
@@ -38,7 +38,10 @@ SKIP_PATH = ("/category/", "/tag/", "/author/", "/page/", "/wp-", "/feed", "/car
 FREE_BAD = {"example", "yourname", "youremail", "yourmail", "email", "name", "username", "your"}
 PATHS = ("/contact", "/contact/", "/contact-us", "/contact-us/", "/contactus", "/contact.html", "/get-in-touch",
          "/about", "/about-us", "/privacy-policy", "/terms", "/support")
-SOCIAL = ("facebook.com", "instagram.com", "linktr.ee", "twitter.com", "x.com")
+SOCIAL = ("facebook.com", "instagram.com", "linktr.ee", "twitter.com", "x.com", "linkedin.com")
+COMMON = ("wikipedia.org", "youtube.com", "youtu.be", "google.com", "goo.gl", "amazon.com", "pinterest.com",
+          "tiktok.com", "reddit.com", "wordpress.org", "gravatar.com", "w.org", "apple.com", "microsoft.com",
+          "bit.ly", "medium.com", "t.co")
 FREE = {"gmail.com", "yahoo.com", "outlook.com", "hotmail.com", "icloud.com", "proton.me", "protonmail.com"}
 GENERIC = {"admin", "administrator", "webmaster", "root"}
 
@@ -300,6 +303,10 @@ def article_scan(html):
     return body, raw, textlen
 
 
+def is_common(d):
+    return any(d == c or d.endswith("." + c) for c in COMMON)
+
+
 def scan_articles(posts, site, skip):
     """Har article ke andar ki emails + us ke saath lagi bahar ki sites. Hata di gayi emails ki wajah bhi."""
     out, dbg, lens = [], [], []
@@ -321,7 +328,7 @@ def scan_articles(posts, site, skip):
         sites = []
         for a in body.find_all("a", href=True):
             d = urlparse(a["href"]).netloc.lower().removeprefix("www.")
-            if d and d != site and d not in SOCIAL and d not in sites:
+            if d and d != site and d not in SOCIAL and not is_common(d) and d not in sites:
                 sites.append(d)
         out.append({"title": title or "Article", "url": url, "emails": emails, "sites": sites[:3]})
     n = sum(1 for p in posts if p[2])
@@ -344,6 +351,31 @@ def scan_articles(posts, site, skip):
     if lens and avg < 400:
         info += " Text bohat kam hai, shayad site content JavaScript se laati hai."
     return out[:40], dbg[:40], info
+
+
+def rank(pages, site):
+    """Pages se emails nikal kar asli hone ke hisaab se tarteeb deta hai."""
+    uniq, sig = [], set()
+    for u, h, k in pages:
+        if hash(h) not in sig:
+            sig.add(hash(h))
+            uniq.append((u, h, k))
+    found = defaultdict(list)  # email -> [(kind, where, page)]
+    for pg, html, where in uniq:
+        for e, k in extract(html):
+            e = e.strip().strip(".,;:").lower()
+            if not is_fake(e):
+                found[e].append((k, where, pg))
+    if any(h[0] != "raw" for hits in found.values() for h in hits):  # asli mil gayi to raw hata dein
+        found = {e: [h for h in hits if h[0] != "raw"] for e, hits in found.items()}
+        found = {e: h for e, h in found.items() if h}
+    res = []
+    for e, hits in found.items():
+        n = len({h[2] for h in hits})
+        k, w, pg = max(hits, key=lambda h: score(e, h[0], h[1], site, 1))
+        res.append({"email": e, "score": score(e, k, w, site, n), "source": k, "where": w, "page": pg})
+    res.sort(key=lambda x: -x["score"])
+    return res, found, uniq
 
 
 def find(url):
@@ -405,41 +437,67 @@ def find(url):
             seen.add(u)
             pages.append((u, content, "contact" if hint_url(urlparse(u).path) else "page"))
 
-    uniq, sig = [], set()
-    for u, h, k in pages:
-        if hash(h) not in sig:
-            sig.add(hash(h))
-            uniq.append((u, h, k))
-    pages = uniq
-    found = defaultdict(list)  # email -> [(kind, where, page)]
-    for pg, html, where in pages:
-        for e, k in extract(html):
-            e = e.strip().strip(".,;:").lower()
-            if not is_fake(e):
-                found[e].append((k, where, pg))
-    if any(h[0] != "raw" for hits in found.values() for h in hits):  # asli mil gayi to raw hata dein
-        found = {e: [h for h in hits if h[0] != "raw"] for e, hits in found.items()}
-        found = {e: h for e, h in found.items() if h}
-    res = []
-    for e, hits in found.items():
-        n = len({h[2] for h in hits})
-        k, w, pg = max(hits, key=lambda h: score(e, h[0], h[1], site, 1))
-        res.append({"email": e, "score": score(e, k, w, site, n), "source": k, "where": w, "page": pg})
-    res.sort(key=lambda x: -x["score"])
+    res, found, pages = rank(pages, site)
     arts, dbg, info = scan_articles(posts, site, set(found))
     return res, [p[0] for p in pages], arts, len(posts), dbg, info
+
+
+def quick_emails(url):
+    """Client ki site: home, contact pages aur us ke LinkedIn/Facebook/Instagram links se email."""
+    if not url.startswith("http"):
+        url = "https://" + url
+    pu = urlparse(url)
+    host = pu.netloc.lower()
+    if not host or not safe_host(host.split(":")[0]):
+        return None
+    site, root = host.removeprefix("www."), f"{pu.scheme}://{pu.netloc}"
+    t0 = time.time()
+    home = fetch(url)
+    if home is None:
+        return None
+    cands, seen = [], {url}
+
+    def add(u, kind):
+        if u not in seen and len(cands) < 10:
+            seen.add(u)
+            cands.append((u, kind))
+
+    for u in contact_pages(url, home):
+        add(u, "contact")
+    for path in ("/contact", "/contact-us", "/about", "/about-us"):
+        add(root + path, "contact")
+    for u in social_links(url, home):
+        add(u, "social")
+        if "facebook.com" in u:
+            add(u + "/about", "social")
+    slist = social_links(url, home)
+    ex = ThreadPoolExecutor(max_workers=10)
+    futs = [ex.submit(fetch, c[0]) for c in cands]
+    wait(futs, timeout=max(1.5, 7.5 - (time.time() - t0)))
+    ex.shutdown(wait=False, cancel_futures=True)
+    pages = [(url, home, "home")]
+    for (u, k), f in zip(cands, futs):
+        if f.done() and not f.cancelled() and f.exception() is None and f.result():
+            pages.append((u, f.result(), k))
+    res, _, _ = rank(pages, site)
+    fetched = {u for (u, k), f in zip(cands, futs) if f.done() and not f.cancelled() and f.exception() is None and f.result()}
+    names = {"linkedin.com": "LinkedIn", "facebook.com": "Facebook", "instagram.com": "Instagram",
+             "linktr.ee": "Linktree", "twitter.com": "Twitter", "x.com": "X"}
+    socials = [{"url": u, "name": names.get(urlparse(u).netloc.removeprefix("www."), "Social"),
+                "ok": u in fetched or u + "/about" in fetched} for u in slist]
+    return res[:3], socials
 
 
 HITS = defaultdict(deque)
 
 
-def too_many():
-    """Ek IP se 1 minute mein 8 se zyada search nahi (spam se bachao)."""
+def too_many(key="find", limit=8):
+    """Ek IP se 1 minute mein limit se zyada search nahi (spam se bachao)."""
     ip = (request.headers.get("X-Forwarded-For", request.remote_addr) or "").split(",")[0].strip()
-    q, now = HITS[ip], time.time()
+    q, now = HITS[(ip, key)], time.time()
     while q and now - q[0] > 60:
         q.popleft()
-    if len(q) >= 8:
+    if len(q) >= limit:
         return True
     q.append(now)
     return False
@@ -447,7 +505,7 @@ def too_many():
 
 @app.post("/api/find")
 def api_find():
-    if too_many():
+    if too_many("find", 8):
         return jsonify(error="Bohat zyada searches. Ek minute baad dobara koshish karein."), 429
     url = ((request.get_json(silent=True) or {}).get("url") or "").strip()
     if not url:
@@ -456,6 +514,19 @@ def api_find():
     if out is None:
         return jsonify(error="Site khul nahi saki (ya site ne bot ko block kiya) ya URL galat hai."), 400
     return jsonify(results=out[0], checked=len(out[1]), pages=out[1], articles=out[2], art_checked=out[3], dropped=out[4], art_info=out[5])
+
+
+@app.post("/api/client")
+def api_client():
+    if too_many("client", 60):
+        return jsonify(emails=[], error="Bohat zyada requests, thori der baad try karein.")
+    url = ((request.get_json(silent=True) or {}).get("url") or "").strip()
+    if not url:
+        return jsonify(emails=[], error="URL nahi mila.")
+    out = quick_emails(url)
+    if out is None:
+        return jsonify(emails=[], socials=[], error="Client ki site khul nahi saki.")
+    return jsonify(emails=out[0], socials=out[1])
 
 
 LOGO = """<svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -493,6 +564,7 @@ h1{text-align:center;font-size:clamp(26px,5vw,38px);margin:0 0 8px}p.sub{text-al
 .meta{color:var(--muted);font-size:12px;margin-top:4px;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 .tag{background:rgba(99,102,241,.14);color:var(--acc);border-radius:999px;padding:2px 9px;font-weight:600}.tag.top{background:rgba(22,163,74,.15);color:var(--ok)}
 .meta a{color:var(--muted)}.cp{border:1px solid var(--line);background:transparent;color:var(--text);border-radius:10px;padding:8px 12px;cursor:pointer}
+.client{font-size:13px;margin-top:8px;color:var(--muted);display:flex;gap:8px;flex-wrap:wrap;align-items:center}.client b{color:var(--text);word-break:break-all}.client .cp{padding:3px 9px;font-size:12px}
 .spin{width:22px;height:22px;border:3px solid var(--line);border-top-color:var(--acc);border-radius:50%;animation:r .8s linear infinite;margin:0 auto 8px}
 @keyframes r{to{transform:rotate(360deg)}}@keyframes up{from{opacity:0;transform:translateY(8px)}}
 footer{text-align:center;color:var(--muted);font-size:12px;margin-top:40px}
@@ -512,6 +584,7 @@ const out=document.getElementById('out'),go=document.getElementById('go');
 const showTab=t=>{document.querySelectorAll('.tab').forEach(b=>b.classList.toggle('on',b.dataset.t===t));document.getElementById('out').hidden=t!=='out';document.getElementById('arts').hidden=t!=='arts'};
 document.getElementById('tabs').onclick=e=>{if(e.target.dataset.t)showTab(e.target.dataset.t)};
 const esc=s=>s.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const bindCopy=b=>b.onclick=()=>{navigator.clipboard.writeText(b.dataset.e);b.textContent='✓ Copied';setTimeout(()=>b.textContent='Copy',1500)};
 const label={mailto:'Mailto link',schema:'Site data',text:'Page text',raw:'Page code'},where={home:'Homepage',contact:'Contact/About',page:'Site page',social:'Social page'};
 document.getElementById('f').onsubmit=async e=>{e.preventDefault();
  const url=document.getElementById('u').value.trim();if(!url)return;
@@ -525,14 +598,25 @@ document.getElementById('f').onsubmit=async e=>{e.preventDefault();
   document.getElementById('tarts').textContent='Articles mein ('+items.length+')';
   const ar=document.getElementById('arts');
   const dbg='<div class="msg">'+esc(d.art_info||'')+'</div>'+((d.dropped&&d.dropped.length)?'<details class="msg"><summary>'+d.dropped.length+' emails hata di gayi (wajah dekhne ke liye click karein)</summary>'+d.dropped.map(x=>'<div><b>'+esc(x.email)+'</b> - '+esc(x.why)+' <a href="'+esc(x.url)+'" target="_blank" rel="noopener">article</a></div>').join('')+'</details>':'');
-  ar.innerHTML=(items.length?items.map((x,i)=>'<div class="item'+(i?'':' best')+'"><div class="info"><div class="mail">'+esc(x.e)+'</div><div class="meta"><span class="tag top">Article mein</span>'+(x.a.sites.length?'<span class="tag">Saath wali site: '+x.a.sites.map(esc).join(', ')+'</span>':'')+'<a href="'+esc(x.a.url)+'" target="_blank" rel="noopener">'+esc(x.a.title.slice(0,60))+'</a></div></div><button class="cp" data-e="'+esc(x.e)+'">Copy</button></div>').join(''):'<div class="msg">'+(d.art_checked||0)+' articles check kiye, koi email nahi mili.'+(d.art_checked?'':' (Site ke articles khul nahi sake, shayad site ne block kiya.)')+'</div>')+dbg;
-  ar.querySelectorAll('.cp[data-e]').forEach(b=>b.onclick=()=>{navigator.clipboard.writeText(b.dataset.e);b.textContent='✓ Copied';setTimeout(()=>b.textContent='Copy',1500)});
+  ar.innerHTML=(items.length?items.map((x,i)=>'<div class="item'+(i?'':' best')+'"><div class="info"><div class="mail">'+esc(x.e)+'</div><div class="meta"><span class="tag top">Article mein</span>'+(x.a.sites.length?'<span class="tag">Saath wali site: '+x.a.sites.map(esc).join(', ')+'</span>':'')+'<a href="'+esc(x.a.url)+'" target="_blank" rel="noopener">'+esc(x.a.title.slice(0,60))+'</a></div>'+x.a.sites.map(s=>'<div class="client" data-s="'+esc(s)+'">'+esc(s)+': client ki email dhoond rahe hain...</div>').join('')+'</div><button class="cp" data-e="'+esc(x.e)+'">Copy</button></div>').join(''):'<div class="msg">'+(d.art_checked||0)+' articles check kiye, koi email nahi mili.'+(d.art_checked?'':' (Site ke articles khul nahi sake, shayad site ne block kiya.)')+'</div>')+dbg;
+  ar.querySelectorAll('.cp[data-e]').forEach(bindCopy);
+  const sitesAll=[...new Set(items.flatMap(x=>x.a.sites))].slice(0,8);
+  (async()=>{let i=0;
+   const worker=async()=>{while(i<sitesAll.length){const s=sitesAll[i++];let h;
+    try{const r2=await fetch('/api/client',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:s})});const c=await r2.json();const b=(c.emails||[])[0];
+     const soc=(c.socials||[]).map(x=>'<a class="tag" href="'+esc(x.url)+'" target="_blank" rel="noopener">'+esc(x.name)+(x.ok?'':' (login/block)')+' ↗</a>').join(' ');
+     const gs='<a class="tag" href="https://www.google.com/search?q='+encodeURIComponent('"'+s+'" "@gmail.com"')+'" target="_blank" rel="noopener">Google ↗</a>';
+     h=(b?'Client ki email: <b>'+esc(b.email)+'</b> <span class="tag">'+esc(where[b.where]||'')+'</span> <a href="'+esc(b.page)+'" target="_blank" rel="noopener">source</a> <button class="cp" data-e="'+esc(b.email)+'">Copy</button>':(c.error?esc(c.error):'koi email nahi mili'))+' '+soc+' '+gs}
+    catch(_){h='check nahi ho saki'}
+    document.querySelectorAll('.client').forEach(el=>{if(el.dataset.s===s){el.dataset.done='1';el.innerHTML=esc(s)+': '+h;el.querySelectorAll('.cp[data-e]').forEach(bindCopy)}})}};
+   await Promise.all([worker(),worker(),worker()]);
+   document.querySelectorAll('.client').forEach(el=>{if(!el.dataset.done)el.textContent=el.dataset.s+': (limit ki wajah se check nahi hui)'})})();
   const pg='<details class="msg"><summary>'+d.pages.length+' alag pages dekhe gaye (dekhne ke liye click karein)</summary>'+d.pages.map(u=>'<div><a href="'+esc(u)+'" target="_blank" rel="noopener">'+esc(u)+'</a></div>').join('')+'</details>';
   if(!d.results.length){out.innerHTML='<div class="msg">In pages mein koi email nahi mili. Agar email page par nazar aati hai to shayad woh JavaScript ya image se aa rahi hai.</div>'+pg;return}
   const card=(x,i)=>'<div class="item'+(i?'':' best')+'"><div class="info"><div class="mail">'+esc(x.email)+'</div><div class="meta">'+(i?'':'<span class="tag top">Most likely</span>')+'<span class="tag">'+label[x.source]+'</span><span class="tag">'+where[x.where]+'</span><a href="'+esc(x.page)+'" target="_blank" rel="noopener">source</a></div></div><button class="cp" data-e="'+esc(x.email)+'">Copy</button></div>';
   const top=d.results.slice(0,1),rest=d.results.slice(1);
   out.innerHTML=top.map(card).join('')+(rest.length?'<button class="cp" id="more">Baqi '+rest.length+' dikhayein</button><div id="rest" hidden>'+rest.map((x,i)=>card(x,i+1)).join('')+'</div>':'');
-  out.querySelectorAll('.cp[data-e]').forEach(b=>b.onclick=()=>{navigator.clipboard.writeText(b.dataset.e);b.textContent='✓ Copied';setTimeout(()=>b.textContent='Copy',1500)});
+  out.querySelectorAll('.cp[data-e]').forEach(bindCopy);
   const m=document.getElementById('more');if(m)m.onclick=()=>{document.getElementById('rest').hidden=false;m.remove()};
   out.insertAdjacentHTML('beforeend',pg);
  }catch(_){out.innerHTML='<div class="msg err">Server se rabta nahi hua.</div>'}finally{go.disabled=false}};
