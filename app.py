@@ -38,7 +38,8 @@ SM_PATHS = ("/wp-sitemap-posts-post-1.xml", "/post-sitemap.xml", "/sitemap.xml")
 SKIP_PATH = ("/category/", "/tag/", "/author/", "/page/", "/wp-", "/feed", "/cart", "/checkout", "/my-account", "/shop")
 FREE_BAD = {"example", "yourname", "youremail", "yourmail", "email", "name", "username", "your"}
 PATHS = ("/contact", "/contact/", "/contact-us", "/contact-us/", "/contactus", "/contact.html", "/get-in-touch",
-         "/about", "/about-us", "/privacy-policy", "/terms", "/support")
+         "/about", "/about-us", "/privacy-policy", "/terms", "/support", "/advertise", "/advertise-with-us",
+         "/write-for-us", "/guest-post", "/work-with-us", "/disclaimer", "/privacy", "/contact-us.html")
 SOCIAL = ("facebook.com", "instagram.com", "linktr.ee", "twitter.com", "x.com", "linkedin.com")
 COMMON = ("wikipedia.org", "youtube.com", "youtu.be", "google.com", "goo.gl", "amazon.com", "pinterest.com",
           "tiktok.com", "reddit.com", "wordpress.org", "gravatar.com", "w.org", "apple.com", "microsoft.com",
@@ -75,7 +76,7 @@ def fetch(url, xml=False):
                 url = urljoin(url, r.headers.get("Location", ""))
                 continue
             ct = r.headers.get("Content-Type", "text/html")
-            if r.ok and ("text/html" in ct or (xml and "xml" in ct)):
+            if r.ok and ("html" in ct or (xml and "xml" in ct)):
                 return r.raw.read(2_000_000, decode_content=True).decode(r.encoding or "utf-8", "ignore")
             return None
     except requests.RequestException:
@@ -373,7 +374,8 @@ def rank(pages, site):
             if not is_fake(e):
                 found[e].append((k, where, pg))
     if any(h[0] != "raw" for hits in found.values() for h in hits):  # asli mil gayi to raw hata dein
-        found = {e: [h for h in hits if h[0] != "raw" or h[1] == "social"] for e, hits in found.items()}  # social page ke code ki email rakhein
+        # social page ki email, aur contact page ke code mein chhupi Gmail/Yahoo rakhein
+        found = {e: [h for h in hits if h[0] != "raw" or h[1] == "social" or (h[1] == "contact" and e.split("@")[1] in FREE)] for e, hits in found.items()}
         found = {e: h for e, h in found.items() if h}
     res = []
     for e, hits in found.items():
@@ -398,7 +400,8 @@ def domain_age(site):
         return AGE_CACHE[d]
     info = {"domain": d, "created": None, "expires": None, "registrar": None, "source": None, "days": None, "text": None}
     try:
-        r = requests.get("https://rdap.org/domain/" + d, headers={"Accept": "application/rdap+json", "User-Agent": HEADERS["User-Agent"]}, timeout=6)
+        base = "https://rdap.verisign.com/com/v1/domain/" if d.endswith((".com", ".net")) else "https://rdap.org/domain/"
+        r = requests.get(base + d, headers={"Accept": "application/rdap+json", "User-Agent": HEADERS["User-Agent"]}, timeout=8)
         if r.ok:
             j = r.json()
             for ev in j.get("events", []):
@@ -418,7 +421,7 @@ def domain_age(site):
     if not info["created"]:
         try:
             r = requests.get("https://web.archive.org/cdx/search/cdx", params={"url": d, "limit": 1, "output": "json", "fl": "timestamp"},
-                             headers=HEADERS, timeout=6)
+                             headers=HEADERS, timeout=8)
             rows = r.json() if r.ok else []
             if len(rows) > 1:
                 ts = rows[1][0]
@@ -463,7 +466,7 @@ def ext_links_avg(posts, site):
 
 def spam_report(site, scheme, home, pages, posts, res, age):
     """IRFAN ka apna spam/risk andaza (Moz ka Spam Score nahi). Jitna zyada number, utna zyada khatra."""
-    pts, why = 10, []
+    pts, why = 5, []
 
     def add(p, t):
         nonlocal pts
@@ -472,7 +475,7 @@ def spam_report(site, scheme, home, pages, posts, res, age):
 
     days = (age or {}).get("days")
     if days is None:
-        add(8, "Domain ki umar maloom nahi hui")
+        add(0, "Domain ki umar maloom nahi hui (andaze mein shamil nahi)")
     elif days < 365:
         add(25, "Domain 1 saal se nayi hai")
     elif days < 730:
@@ -498,20 +501,20 @@ def spam_report(site, scheme, home, pages, posts, res, age):
     if g:
         add(10, "Guest/sponsored post ki baat likhi hai (" + g[0] + ")")
     avg = ext_links_avg(posts, site)
-    if avg >= 3:
+    if avg >= 4:
         add(15, f"Articles mein ausat {avg:.1f} bahar ke links (link bechne jaisa)")
-    elif avg >= 2:
+    elif avg >= 2.5:
         add(8, f"Articles mein ausat {avg:.1f} bahar ke links")
     if len(text) < 500:
         add(10, "Homepage par bohat kam content")
     if not any(k == "contact" for _, _, k in pages):
-        add(10, "Contact/About page nahi mila")
+        add(6, "Contact/About page nahi mila")
     if not res:
-        add(8, "Koi contact email nahi mili")
+        add(4, "Koi contact email nahi mili")
     elif any(own_domain(r["email"].split("@")[1], site) for r in res):
         add(-5, "Site ki apni domain ki email maujood hai")
     pts = max(0, min(100, pts))
-    return {"score": pts, "level": "low" if pts < 25 else "medium" if pts < 50 else "high", "reasons": why}
+    return {"score": pts, "level": "low" if pts < 30 else "medium" if pts < 55 else "high", "reasons": why}
 
 
 def find(url):
@@ -525,12 +528,13 @@ def find(url):
     t0 = time.time()
     home = fetch(url)
     if home is None:
-        return None
+        age = domain_age(site)
+        return [], [], [], 0, [], "Site ne bot ko block kiya ya khul nahi saki, is liye sirf domain ki umar check hui.", age, None
 
     cands, seen = [], {url}
 
     def add(u, kind):
-        if u not in seen and len(cands) < 18:
+        if u not in seen and len(cands) < 26:
             seen.add(u)
             cands.append((u, kind))
 
@@ -542,12 +546,12 @@ def find(url):
         add(u, "social")
         if "facebook.com" in u:
             add(u + "/about", "social")
-    ex = ThreadPoolExecutor(max_workers=16)
+    ex = ThreadPoolExecutor(max_workers=32)
     agef = ex.submit(domain_age, site)
     futs = [ex.submit(fetch, c[0]) for c in cands]
     wpf, postf, feedf = ex.submit(wp_pages, root), ex.submit(wp_posts, root), ex.submit(feed_posts, root)
     smf = [ex.submit(fetch, root + sp, True) for sp in SM_PATHS]
-    wait(futs + smf + [wpf, postf, feedf], timeout=4.5)
+    wait(futs + smf + [wpf, postf, feedf], timeout=5.5)
     got = lambda f: f.result() if f.done() and not f.cancelled() and f.exception() is None else None
     htmls, wpl = [got(f) for f in futs], got(wpf) or []
     posts = list(got(postf) or [])
@@ -562,7 +566,7 @@ def find(url):
             art_urls.append(u)
     art_urls = art_urls[:20]
     f2 = [ex.submit(fetch, u) for u in art_urls]
-    wait(f2, timeout=max(1.5, 8.5 - (time.time() - t0)))
+    wait(f2, timeout=max(1.5, 9 - (time.time() - t0)))
     wait([agef], timeout=3)
     ex.shutdown(wait=False, cancel_futures=True)
     age = got(agef) or {"domain": reg_domain(site), "created": None}
@@ -651,7 +655,7 @@ def api_find():
         return jsonify(error="URL likhein."), 400
     out = find(url)
     if out is None:
-        return jsonify(error="Site khul nahi saki (ya site ne bot ko block kiya) ya URL galat hai."), 400
+        return jsonify(error="URL galat hai ya yeh address allowed nahi."), 400
     return jsonify(results=out[0], checked=len(out[1]), pages=out[1], articles=out[2], art_checked=out[3], dropped=out[4], art_info=out[5], age=out[6], spam=out[7])
 
 
@@ -762,7 +766,7 @@ function renderAge(a){const el=document.getElementById('p2');
  const y=a.days/365,bands=[['Nayi','1 saal se kam',y<1],['Jawan','1-3 saal',y>=1&&y<3],['Qaaim','3-7 saal',y>=3&&y<7],['Purani','7+ saal',y>=7]];
  el.innerHTML='<div class="hero"><div class="big">'+esc(a.text)+'</div><div class="cap">'+esc(a.domain)+' ki umar</div></div><div class="bands">'+bands.map(b=>'<div class="band'+(b[2]?' on':'')+'"><b>'+b[0]+'</b><small>'+b[1]+'</small></div>').join('')+'</div><div class="rows"><div><span>Register hui</span><b>'+esc(a.created)+'</b></div>'+(a.expires?'<div><span>Expire hogi</span><b>'+esc(a.expires)+'</b></div>':'')+(a.registrar?'<div><span>Registrar</span><b>'+esc(a.registrar)+'</b></div>':'')+'<div><span>Zariya</span><b>'+esc(a.source)+'</b></div></div>'}
 function renderSpam(s){const el=document.getElementById('p3');
- if(!s){el.innerHTML='<div class="msg">Andaza nahi ban saka.</div>';return}
+ if(!s){el.innerHTML='<div class="msg">Andaza nahi ban saka (site ne bot ko block kiya ya khul nahi saki).</div>';return}
  const L=[['low','Low','Kam khatra'],['medium','Medium','Darmiyana'],['high','High','Zyada khatra']];
  el.innerHTML='<div class="levels">'+L.map(x=>'<div class="lv '+x[0]+(s.level===x[0]?' on':'')+'"><b>'+x[1]+'</b><small>'+x[2]+'</small></div>').join('')+'</div><div class="meter"><i style="width:'+s.score+'%"></i></div><div class="cap" style="text-align:center">Andaza: <b>'+s.score+' / 100</b> (jitna zyada, utna zyada khatra)</div><div class="rows">'+s.reasons.map(r=>'<div><span>'+esc(r.t)+'</span><b class="'+(r.p>0?'bad':'good')+'">'+(r.p>0?'+':'')+r.p+'</b></div>').join('')+'</div><p class="note">Yeh IRFAN ka apna andaza hai (domain ki umar, domain ka naam, content aur articles ke links se). Moz wala Spam Score nahi, woh Moz ka private number hai.</p>'}
 document.getElementById('f').onsubmit=async e=>{e.preventDefault();
@@ -794,7 +798,7 @@ document.getElementById('f').onsubmit=async e=>{e.preventDefault();
    await Promise.all([worker(),worker(),worker()]);
    document.querySelectorAll('.client').forEach(el=>{if(!el.dataset.done)el.textContent=el.dataset.s+': (limit ki wajah se check nahi hui)'})})();
   const pg='<details class="msg"><summary>'+d.pages.length+' alag pages dekhe gaye (dekhne ke liye click karein)</summary>'+d.pages.map(u=>'<div><a href="'+esc(u)+'" target="_blank" rel="noopener">'+esc(u)+'</a></div>').join('')+'</details>';
-  if(!d.results.length){out.innerHTML='<div class="msg">In pages mein koi email nahi mili. Agar email page par nazar aati hai to shayad woh JavaScript ya image se aa rahi hai.</div>'+pg;return}
+  if(!d.results.length){out.innerHTML='<div class="msg">'+(d.pages.length?'In pages mein koi email nahi mili. Agar email page par nazar aati hai to shayad woh JavaScript ya image se aa rahi hai.':esc(d.art_info||'Site khul nahi saki (shayad site ne bot ko block kiya).'))+'</div>'+(d.pages.length?pg:'');return}
   const card=(x,i)=>'<div class="item'+(i?'':' best')+'"><div class="info"><div class="mail">'+esc(x.email)+'</div><div class="meta">'+(i?'':'<span class="tag top">Most likely</span>')+'<span class="tag">'+label[x.source]+'</span><span class="tag">'+where[x.where]+'</span><a href="'+esc(x.page)+'" target="_blank" rel="noopener">source</a></div></div><button class="cp" data-e="'+esc(x.email)+'">Copy</button></div>';
   const top=d.results.slice(0,1),rest=d.results.slice(1);
   out.innerHTML=top.map(card).join('')+(rest.length?'<button class="cp" id="more">Baqi '+rest.length+' dikhayein</button><div id="rest" hidden>'+rest.map((x,i)=>card(x,i+1)).join('')+'</div>':'');
